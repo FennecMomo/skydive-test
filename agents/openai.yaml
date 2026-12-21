@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skydive 软件测试"
+  short_description: "置顶提醒后让 Skydive 实测软件，回传结果并收起浮窗"
+  default_prompt: "使用 $skydive-test 让 Skydive 测试指定软件，先置顶提醒，回传实际结果后停止操作并收起浮窗。"

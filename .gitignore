@@ -1,0 +1,11 @@
+# Keep local reports and compiled helpers out of source control.
+*.json
+*.jsonl
+*.log
+*.exe
+*.pdb
+*.zip
+*.tmp
+.vs/
+bin/
+obj/
