@@ -7,6 +7,21 @@ description: 用户要求让 Skydive 在本机 Windows 桌面测试、验收或�
 
 按用户指定的范围测试。先确认目标软件、操作和预期，优先使用现有的测试数据和已打开的目标窗口。需要启动软件时按项目约定准备可运行版本。避免把密码、密钥、客户数据放进指令。首次设置、登录或权限弹窗交给用户处理。
 
+## 会话与权限
+
+在 PowerShell 7 用普通权限运行。先确定已安装的脚本路径。
+
+```powershell
+$homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+$script = Join-Path $homeDir 'skills\skydive-test\scripts\Invoke-SkydiveTest.ps1'
+```
+
+用 `& $script -Check` 查状态。检查不会拉起 Skydive、发送任务或弹出 Windows 授权。可直接读到控件时沿用普通权限。只有 `needs_authorization` 或多轮实测确实需要单独授权时，才执行 `& $script -OpenSession` 打开「Skydive 测试会话」。重复调用复用原窗口。普通窗口可留待用户连接 ToDesk 后再处理，未确认时不排队执行测试。
+
+- 告知用户仅需在普通窗口点「授权测试助手」，核对 Windows 提示为 `SkydiveTest.exe` 后亲自确认一次。只有点击该按钮才请求权限。不代点、不修改 UAC，不提升 PowerShell、被测软件或整个桌面。不使用系统服务或计划任务。用户取消或拒绝后停止，不自动重弹。
+- 用 `& $script -SessionStatus` 查看 `waiting_confirmation`、`confirming`、`authorized`、`busy`、`closed`。确认后窗口自动最小化。再用 `-Check` 验证真实控件状态，授权不代表测试通过。无需用户另发消息。ToDesk 断开本身不结束会话，桌面锁定会结束。
+- 只复用当前 Windows 用户、登录桌面和同一 Codex 会话内的助手。手工从终端调用时沿用原 PowerShell 窗口。默认授权 240 分钟，可用 `-OpenSession -SessionMinutes 120` 改为 5 至 480 分钟，等待确认的普通窗口最长保留 12 小时。整轮测试结束用 `& $script -CloseSession`，确认 `-SessionStatus` 返回 `closed`。用户可随时在窗口结束授权。不要等到期代替主动收尾。
+
 ## 发送任务
 
 开始前用一句话告知用户即将共享桌面并短暂占用鼠标键盘。脚本会在当前屏幕中央置顶提醒，默认倒计时 6 秒。期间有键鼠输入会重新计时，可点击“取消本次测试”。不要跳过提醒，也不要在等待回传时操作桌面。
@@ -14,15 +29,18 @@ description: 用户要求让 Skydive 在本机 Windows 桌面测试、验收或�
 在 PowerShell 7（`pwsh.exe`）运行技能自带的脚本。每次发送一个明确的任务，包含窗口名、具体步骤、通过条件和禁止操作。脚本会自动附加回传指令。
 
 ```powershell
-$homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-$script = Join-Path $homeDir 'skills\skydive-test\scripts\Invoke-SkydiveTest.ps1'
+
 & $script -Task '在已打开的本地计数器窗口，从 0 开始点击两次加 1，分别检查显示 1 和 2。记录最终值。'
 ```
 
 - 复杂指令可用 `-TaskFile` 读取 UTF-8 文本，替代 `-Task`。按任务调整 `-TimeoutSeconds`（默认 600）或 `-CountdownSeconds`（默认 6）。需要落盘时用 `-ReportPath` 指定一个尚不存在的 JSON 文件，否则直接从标准输出获取。
 - 需要诊断时单独运行 `& $script -Check`。它只检查当前状态，不发送、不开始共享。`ready` 表示输入框空闲，`hidden` 表示后台运行，`not_running` 表示没找到运行实例。正式任务在需要时会用 `codex://skydive` 唤起。
-- 脚本使用 Windows 自带的 .NET Framework 临时编译助手。普通权限无法识别 Skydive 控件时按需通过 Windows 的“以管理员身份运行”启动该助手。它只操作独立的 Skydive 窗口，不提升被测软件的权限。无法识别控件、已有任务或草稿时保留现场。
+- 脚本使用 Windows 自带的 .NET Framework 临时编译助手。高权限助手只识别并操作本桌面的官方 Skydive 浮窗，不执行命令或读写报告文件。用户草稿、菜单、别的任务和设置向导均保留。
+- 若断线或超时后 Skydive 恢复了上一条测试草稿，同一个已授权助手只在内存中核对最后一条已发出且未回传的完整原文、随机回传编号、进程号与启动时间。检查只读。匹配时 `-Check` 返回 `ready` 并明确提示原文仍在。先核对现场和存档，再下发另一条明确的新任务。助手不会重发该草稿，提交前会再次核对焦点与原文。只改一个字、切换进程、重新授权、已有任务或无法确认归属时均不接管。主动取消不进入接续流程。更新技能文件不会改变已在运行的助手。
+- 断线时优先等原连接恢复。默认每次恢复窗口为 60 秒，可设 `-ReconnectSeconds 120`。提交前会重新识别进程和控件，浮窗消失时尝试重新唤起。尝试发送后只观察原进程并等待回传，不重按发送、不操作替代进程。网络本身仍由 Skydive 管理。看到 `disconnected` 或 `unavailable` 时先读 `sendAttempted`、`session`、`reconnectAttempts` 并复查 `-Check`，不直接切换低层测试手段。若 `sendAttempted` 为真，先核对现场、报告和存档，避免重做已执行的步骤。
 - 等待同一次命令返回。工具给出仍在运行的会话 ID 时继续读取该会话，切勿再次运行脚本。收到回传前不要自行结束脚本。
+- 区分授权、投送和执行。会话有授权或处于忙碌状态，都不能单独证明 Skydive 正在操作。检查返回 `busy` 时读 `detail` 中具体的控件状态。浮窗标记、菜单、草稿和多个输入区域可能让空闲桌面看起来像在执行工作。没有直接证据时说明当前在等什么，不推断是 Windows 授权、网络或用户操作。
+- 如果没有新回传、操作记录或现场变化，重连一轮后仍受阻，及时告知用户最后确认的动作、当前是否占用键鼠以及下一次检查的时间。只有在监测时要说明没有新任务发出。优先短间隔检查恢复情况，随后适当延长。保留当前连接，不替用户关闭菜单、覆盖草稿或重新发出可能已执行的指令。恢复后从已核实的断点继续，若仍无法恢复则主动结束本轮授权并标明未测项。
 
 ## 核对并反馈
 
