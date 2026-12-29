@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -37,8 +38,16 @@ abstract class TestWindow : Form
         control.SetBounds(Px(x), Px(y), Px(w), Px(h));
         control.Text = text;
         control.ForeColor = ForeColor;
+        if (control is Label) control.BackColor = Color.Transparent;
         Controls.Add(control);
         return control;
+    }
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        var bottom = BackColor == Color.White ? Color.FromArgb(235, 241, 249) : Color.FromArgb(15, 30, 52);
+        using (var brush = new LinearGradientBrush(ClientRectangle, BackColor, bottom, 80f))
+            e.Graphics.FillRectangle(brush, ClientRectangle);
     }
     protected Button ActionButton(string label, int x, int y, int w, Color bg, Color fg, EventHandler click)
     {
@@ -48,6 +57,25 @@ abstract class TestWindow : Form
         button.Cursor = Cursors.Hand;
         button.BackColor = bg;
         button.ForeColor = fg;
+        button.FlatAppearance.MouseOverBackColor = bg.GetBrightness() > .75f ?
+            Color.FromArgb(196, 217, 247) : Color.FromArgb(bg.R + 18, bg.G + 24, bg.B + 22);
+        button.FlatAppearance.MouseDownBackColor = bg.GetBrightness() > .75f ?
+            Color.FromArgb(167, 198, 239) : ControlPaint.Dark(bg, .15f);
+        button.MouseEnter += delegate { if (button.Enabled) button.BackColor = button.FlatAppearance.MouseOverBackColor; };
+        button.MouseLeave += delegate { button.BackColor = bg; };
+        button.EnabledChanged += delegate { if (!button.Enabled) button.BackColor = bg; };
+        button.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            if (!button.Enabled)
+            {
+                e.Graphics.Clear(Color.FromArgb(213, 222, 233));
+                TextRenderer.DrawText(e.Graphics, button.Text, button.Font, button.ClientRectangle, Color.FromArgb(80, 96, 116),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            }
+            using (var brush = new LinearGradientBrush(button.ClientRectangle,
+                Color.FromArgb(18, Color.White), Color.FromArgb(13, Color.Black), 90f))
+                e.Graphics.FillRectangle(brush, button.ClientRectangle);
+        };
         button.Click += click;
         return button;
     }
@@ -135,7 +163,16 @@ sealed class ReportWindow : TestWindow
 {
     internal readonly TextBox Notes;
     internal string Verdict, Report;
-    internal bool Armed;
+    bool armed;
+    internal bool Armed
+    {
+        get { return armed; }
+        set
+        {
+            armed = value;
+            foreach (Control c in Controls) if (c is Button) c.Enabled = value;
+        }
+    }
     readonly Label label;
     protected override bool ShowWithoutActivation { get { return true; } }
     internal ReportWindow(string token) : base(464, 272, false)
@@ -145,11 +182,18 @@ sealed class ReportWindow : TestWindow
         label = Add(new Label { TextAlign = ContentAlignment.MiddleLeft }, "测试回传 " + token, 20, 10, 425, 41, 23, true);
         Notes = Add(new TextBox {
             Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
-            AccessibleName = "实际测试结果和未测项", MaxLength = 24000, BorderStyle = BorderStyle.FixedSingle
+            AccessibleName = "实际测试结果和未测项", MaxLength = 24000, BorderStyle = BorderStyle.Fixed3D
         }, "", 22, 60, 420, 128, 17, false);
         ActionButton("通过并回传", 22, 206, 132, Blue, Color.White, delegate { Submit("passed"); });
         ActionButton("失败并回传", 166, 206, 132, Color.FromArgb(163, 46, 48), Color.White, delegate { Submit("failed"); });
         ActionButton("受阻并回传", 310, 206, 132, Color.FromArgb(224, 232, 242), Ink, delegate { Submit("blocked"); });
+        Armed = false;
+    }
+    internal void WaitForReconnect()
+    {
+        if (Verdict != null) return;
+        Armed = true;
+        label.Text = Text + " · 等待重连回传";
     }
     internal void Submit(string status)
     {

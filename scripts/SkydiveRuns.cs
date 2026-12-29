@@ -14,6 +14,7 @@ sealed class RunJournal
     public Result result;
     public TaskTicket ticket;
     public bool quit;
+    internal string directory;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     internal static string Root
     {
@@ -38,7 +39,7 @@ sealed class RunJournal
         }
         using (var process = Process.GetCurrentProcess())
         {
-            var journal = new RunJournal {result = r, quit = quit, pid = process.Id, started = process.StartTime.ToFileTimeUtc()};
+            var journal = new RunJournal {directory = root, result = r, quit = quit, pid = process.Id, started = process.StartTime.ToFileTimeUtc()};
             journal.Save(root, "starting", true);
             return journal;
         }

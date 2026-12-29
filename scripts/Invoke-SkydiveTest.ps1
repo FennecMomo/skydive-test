@@ -86,8 +86,18 @@ if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdenti
     throw 'Launch the client from a normal PowerShell window. Only the narrow UI helper may request permission.'
 }
 if (-not $SessionWindow) {
-    $parentProcess = (Get-Process -Id $PID).Parent
-    $OwnerProcessId = if ($env:CODEX_THREAD_ID -and $parentProcess.ProcessName -eq 'codex') { $parentProcess.Id } else { $PID }
+    # A short-lived "pwsh -File" child must not own the authorization window.
+    # Follow only the same shell executable, never an arbitrary process tree.
+    $shell = Get-Process -Id $PID
+    $OwnerProcessId = $PID
+    $caller = $shell.Parent
+    if ($caller -and $caller.Path -eq $shell.Path -and $caller.SessionId -eq $shell.SessionId) {
+        if ([Environment]::GetCommandLineArgs() -contains '-File') { $OwnerProcessId = $caller.Id }
+        $caller = $caller.Parent
+    }
+    if ($env:CODEX_THREAD_ID -and $caller -and $caller.ProcessName -eq 'codex' -and $caller.SessionId -eq $shell.SessionId) {
+        $OwnerProcessId = $caller.Id
+    }
 }
 if ($OpenSession) {
     # Leave the ordinary window available for a later ToDesk connection. A check

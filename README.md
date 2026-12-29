@@ -49,7 +49,11 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 
 打开「Skydive 测试会话」后，只有你点击「授权测试助手」才会弹出 Windows 权限提示。请核对程序名为 `SkydiveTest.exe` 后亲自确认。可以提前查看[会话代码](scripts/SkydiveSession.cs)和[浮窗操作代码](scripts/SkydiveBridge.cs)。PowerShell 和被测软件保持原有权限。
 
-用 `& $run -SessionStatus` 查看状态。显示 `authorized` 后再运行 `& $run -Check`，确认控件可用。授权可在同一会话中复用，每次任务仍有倒计时。测试结束后运行 `& $run -CloseSession`，再查状态应为 `closed`。锁屏也会结束会话。
+用 `& $run -SessionStatus` 查看状态。显示 `authorized` 后再运行 `& $run -Check`，确认控件可用。读取任务库和状态本身不需要管理员授权。部分 Windows 环境中，普通进程能找到 Skydive 窗口，但看不到输入框；这种情况下自动填写任务需要单独授权助手。
+
+**同一段授权可以连续测试。** 单次测试完成、失败、断线或取消，都不需要关闭授权。已授权窗口右上角 × 只会最小化。只有需要结束授权时才点“结束授权”或运行 `& $run -CloseSession`。锁屏、注销、到期或所属进程退出也会结束授权。默认有效期 240 分钟，从授权成功开始计算。结束后可用 `-SessionStatus` 查看上次记录的原因，诊断文件仅含状态代码，不能恢复任何权限。
+
+授权限当前 Windows 用户、登录桌面和原 Codex 会话。手工使用时保留原 PowerShell 窗口。每次任务仍有置顶倒计时；移动鼠标或按键会重新计时。`-Async` 也会在同一桌面操作。另见[同机独立桌面备选方案](docs/同机独立桌面方案.md)，本版未安装或启用虚拟机。
 
 ## 命令行
 
@@ -77,10 +81,18 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 | `-Async` | 启动后台助手，返回本机 `runId`。Skydive 仍使用当前交互桌面 |
 | `-Status` / `-Result` / `-Wait` | 用异步任务的 `runId` 查看状态、读取报告或等待结束 |
 | `-CountdownSeconds` | 置顶提醒时长，默认 6 秒，可选 3–30 秒 |
-| `-TimeoutSeconds` | 等待回传的时长，默认 600 秒 |
-| `-ReconnectSeconds` | 每次等待连接恢复的时长，默认 60 秒，可选 1–600 秒 |
+| `-TimeoutSeconds` | 自允许提交起计算的总回传等待时长，默认 600 秒；配合 `-Wait` 只限制该次查询 |
+| `-ReconnectSeconds` | 主动重新识别 Skydive 浮窗的时限，默认 60 秒，可选 1–600 秒，不缩短已发送任务的回传期限 |
 | `-ReportPath` | 另存为新 JSON 文件，保留已有文件 |
 | `-Quit` | 正常回传后彻底退出 Skydive。下次启动可能再次出现设置向导 |
+
+### 手动重连后继续回传
+
+窗口模式会先创建本次的“测试回传 XXXXX”，再唤起 Skydive。若自动唤起失败，可以手动打开 Skydive；启动等待使用 `-ReconnectSeconds` 和 `-TimeoutSeconds` 中较长的一项。等待期间发现手动输入时，提交前会再次提醒。尚未发送时回传按钮不可用。已有其他任务、用户草稿、必须完成设置或未获得必要授权时会明确停止。
+
+允许提交后，原窗口和已填文字会保留到收到报告、主动关闭回传窗口、授权会话结束或等待超时。遇到连接错误、指令退回草稿、助手断开或重试用完时，手动重连后仍可在同一个窗口回传。**不要重新下发可能已执行的指令。** 原任务能否继续执行仍由 Skydive 决定。
+
+使用异步任务的 `-Status <runId>`，或在授权会话中使用 `-SessionStatus`。查看 `replyWindow` 确认编号，`phase=waiting_launch` 表示等待浮窗启动，`phase=waiting_reconnect` 表示已转为被动等待。此时不会再按发送、操作新进程或自动关闭重连后的浮窗。`lateReport=true` 表示已接到延迟回传。`cleanup=preserved` 表示保留了现场，即使有报告也可能返回非零退出码，需读取 JSON。
 
 ### 短结果与异步查询
 

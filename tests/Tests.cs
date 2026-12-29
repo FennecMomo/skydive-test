@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -243,15 +244,173 @@ static class Tests
         }
         finally { if (form.IsHandleCreated) form.BeginInvoke(new Action(form.Close)); ui.Join(3000); }
     }
+    // Replay the worker protocol without asking Skydive to operate the desktop.
+    static void DelayedReply(string transitions, bool cancel)
+    {
+        var r = new Result { replyMode = "Window" };
+        var req = new Request { runId=r.runId, timeout=3, reconnect=1, evidence=new Evidence(), replyMode="Window" };
+        bool useJournal = transitions.Contains("connection_error");
+        if (useJournal) r.journal = RunJournal.Start(Root,r,false);
+        using (var form = new ReportWindow(SkydiveTest.Code(req)))
+        using (var timer = new System.Windows.Forms.Timer {Interval=750})
+        using (var input = new StreamReader(new MemoryStream(Encoding.UTF8.GetBytes("plan\nattempt post_message\n"+transitions))))
+        using (var stream = new MemoryStream())
+        using (var output = new StreamWriter(stream,new UTF8Encoding(false)){AutoFlush=true})
+        {
+            form.Show();
+            var original = form.Handle;
+            r.replyWindow = form.Text;
+            form.Notes.Text = "重连前";
+            bool same = false;
+            bool statusOk = false;
+            timer.Tick += delegate {
+                timer.Stop();
+                same = form.Visible && form.Armed && form.Handle == original && form.Notes.Text=="重连前";
+                if (useJournal)
+                {
+                    var status = RunJournal.Lookup(Root,Root,r.runId,"status",0).result;
+                    statusOk = status.status=="running" && status.phase=="waiting_reconnect" &&
+                        status.replyWindow==form.Text && status.waitReason=="connection_error";
+                }
+                if (cancel) form.Close();
+                else { form.Notes.AppendText("和重连后"); form.Submit("passed"); }
+            };
+            timer.Start();
+            try { SkydiveTest.Exchange(req,r,form,input,output); }
+            catch (IOException) { if (transitions != "" || !r.reportReceived) throw; }
+            Check(same,"lost original report window after "+transitions);
+            Check(cancel ? r.status=="cancelled" : r.report=="重连前和重连后" && r.status=="passed","late report");
+            Check(Encoding.UTF8.GetString(stream.ToArray()).Replace("\r","")=="go\n"+
+                (transitions=="" ? "" : (cancel?"cancel":"done")+"\n"),"no duplicate send");
+            Check(cancel || r.lateReport && r.cleanup=="preserved", "no cleanup on a replacement process");
+            if (useJournal)
+            {
+                Check(statusOk,"reconnect observable during wait");
+                SkydiveTest.Complete(r,false,Stopwatch.StartNew());
+                var query = RunJournal.Lookup(Root,Root,r.runId,"result",0).result;
+                Check(query.lateReport && query.report=="重连前和重连后" && query.phase=="finished","receipt after reconnect");
+            }
+        }
+    }
+    static void LaunchRecovery()
+    {
+        var r = new Result();
+        var req = new Request { runId=r.runId, timeout=4, reconnect=1 };
+        using (var form = new ReportWindow(SkydiveTest.Code(req)))
+        {
+            form.Show();
+            IntPtr h = form.Handle;
+            int launches=0;
+            var watch=Stopwatch.StartNew();
+            bool ready = SkydiveTest.EnsureWindow(req,r,form,()=>watch.ElapsedMilliseconds>1650,
+                delegate { launches++; throw new IOException("simulated launch error"); });
+            Check(ready && launches==1 && form.Visible && h==form.Handle && !form.Armed, "manual launch");
+            Check(!r.sendAttempted && r.phase=="waiting_launch", "pre-dispatch wait");
+            r.sendAttempted=true;
+            r.replyClock.Start();
+            req.timeout=1;
+            SkydiveTest.WaitForLateReport(req,r,form);
+            Check(r.status=="timeout" && !r.reportReceived && r.replyClock.ElapsedMilliseconds<1600,"bounded waiting");
+        }
+    }
+    static void Reminder()
+    {
+        // Simulate a changed Windows input timestamp without generating any input.
+        using (var notice = new CountdownWindow(3))
+        {
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var last = typeof(CountdownWindow).GetField("last",flags);
+            var quiet = (Stopwatch)typeof(CountdownWindow).GetField("quiet",flags).GetValue(notice);
+            notice.Begin();
+            Thread.Sleep(270);
+            last.SetValue(notice,unchecked(CountdownWindow.LastInput()-1));
+            notice.Tick();
+            Check(quiet.ElapsedMilliseconds<200 && !notice.Ready && notice.Visible, "idle counter resets on input");
+            notice.Controls.OfType<Button>().Single().PerformClick();
+            Check(!notice.Visible && !notice.Ready,"cancel countdown");
+        }
+    }
+    static void SessionLifetime()
+    {
+        // A private test window and non-elevated child exercise the real lifetime
+        // logic. No authorization button, UAC or Skydive task is invoked.
+        var req = new Request {owner=Process.GetCurrentProcess().Id,minutes=5};
+        string key = Guid.NewGuid().ToString("N");
+        string original = Environment.GetEnvironmentVariable("CODEX_THREAD_ID");
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SkydiveTest","Sessions",key+".state");
+        Environment.SetEnvironmentVariable("CODEX_THREAD_ID",key);
+        try
+        {
+            using (var child = new SkydiveTest.Link())
+            using (var s = new SkydiveSession(req, "Fixture-"+key))
+            {
+                s.Show();
+                Application.DoEvents();
+                child.Open(false,5);
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                typeof(SkydiveSession).GetField("link", flags).SetValue(s,child);
+                typeof(SkydiveSession).GetField("expires", flags).SetValue(s, DateTime.UtcNow.AddMinutes(5));
+                s.RefreshLabels();
+                int pid = child.Pid;
+                s.Close();
+                Application.DoEvents();
+                Check(!s.IsDisposed && s.WindowState==FormWindowState.Minimized && child.IsAlive,"X minimizes");
+                for (int i=0;i<2;i++)
+                {
+                    var probe = new Request {task="fixture", timeout=2, countdown=3, reconnect=1,
+                        evidence=new Evidence {window="missing-"+key, expectedText="missing"}};
+                    // Keep the fixture entirely local. Failed preflight cannot write to the worker.
+                    Result reply = SkydiveTest.Perform(probe,child);
+                    Check(reply.status=="target_changed" && !reply.sendAttempted && child.IsAlive && child.Pid==pid,
+                        "preflight failure retains the original helper");
+                }
+                // Disconnect a waiting local listener. The independent helper must survive.
+                var listener = typeof(SkydiveSession).GetField("listener", flags);
+                ((IDisposable)listener.GetValue(s)).Dispose();
+                var timer=Stopwatch.StartNew();
+                while (timer.ElapsedMilliseconds<1400) { Application.DoEvents(); Thread.Sleep(30); }
+                Check(!s.IsDisposed && child.IsAlive && child.Pid==pid && listener.GetValue(s)!=null,
+                    "listener reconnect keeps original helper");
+                s.WindowState=FormWindowState.Normal;
+                Application.DoEvents();
+                foreach (Control c in s.Controls) if(c.Text=="结束授权") { ((Button)c).PerformClick(); break; }
+                Application.DoEvents();
+                Check(s.IsDisposed && !child.IsAlive,"explicit session end");
+                var r = new Result();
+                SkydiveSession.DescribeClosed(req.owner,r);
+                Check(r.detail!=null && r.detail.Contains("通过窗口"),"close diagnostic");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CODEX_THREAD_ID", original);
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+    [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 4 && args[0]=="--skydive-worker") return SkydiveTest.Main(args);
         try
         {
             Store();
             Prompts();
             Async();
             Log();
-            if (args.Length > 0 && args[0]=="True") UI();
+            if (args.Length > 0 && args[0]=="True")
+            {
+                DelayedReply("sent\nnotice connection_error\nend preserved\n",false);
+                DelayedReply("notice draft_returned\nend preserved\n",false);
+                DelayedReply("error simulated worker error\n",false);
+                DelayedReply("sent\nretry\ndisconnected lost\n",false);
+                DelayedReply("sent\nend stopped\n",true);
+                DelayedReply("",false);
+                LaunchRecovery();
+                Reminder();
+                SessionLifetime();
+                UI();
+            }
             Console.WriteLine("PASS " + count + " checks");
             return 0;
         }

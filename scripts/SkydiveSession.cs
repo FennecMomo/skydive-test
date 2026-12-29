@@ -24,6 +24,11 @@ sealed class SkydiveSession : TestWindow
     static readonly int Desktop = Process.GetCurrentProcess().SessionId;
     static readonly string Shell = SkydiveBridge.ImagePath(ProcessParent(Self));
     static SkydiveSession active;
+    Result current;
+    internal static void SetCurrent(Result result)
+    {
+        if (active != null) active.current = result;
+    }
     static int ProcessParent(int id)
     {
         using (var p = new ManagementObject("Win32_Process.Handle='" + id + "'"))
@@ -37,6 +42,48 @@ sealed class SkydiveSession : TestWindow
             thread.ToString("N") : "console";
         return "SkydiveTest.local.v3." + WindowsIdentity.GetCurrent().User.Value + "." + Desktop + "." + owner + "." + scope;
     }
+    // This marker is diagnostic only. It cannot grant, discover or restore a session.
+    static string LastStatePath(int owner)
+    {
+        Guid thread;
+        string key = Guid.TryParse(Environment.GetEnvironmentVariable("CODEX_THREAD_ID"), out thread) ?
+            thread.ToString("N") : "console-" + owner;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SkydiveTest", "Sessions", key + ".state");
+    }
+    void Remember(string code)
+    {
+        try
+        {
+            string path = LastStatePath(owner);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, code, Encoding);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+    internal static void DescribeClosed(int owner, Result r)
+    {
+        try
+        {
+            var file = new FileInfo(LastStatePath(owner));
+            if (!file.Exists || file.Length > 80) return;
+            switch (File.ReadAllText(file.FullName, Encoding))
+            {
+                case "command": r.Note("上次通过 -CloseSession 结束授权。"); break;
+                case "user": r.Note("上次通过窗口结束会话。"); break;
+                case "expired": r.Note("上次授权已到期。"); break;
+                case "waiting_expired": r.Note("上次等待确认超时。"); break;
+                case "locked": r.Note("上次因锁屏或注销结束授权。"); break;
+                case "owner_exit": r.Note("上次所属 Codex 或 PowerShell 进程已退出。"); break;
+                case "shutdown": r.Note("上次窗口随系统或应用退出。"); break;
+                case "open": case "authorized": case "helper_exit":
+                    r.Note("上次未记录正常退出，当前作用域内没有可连接的会话。"); break;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
     // In Codex the launcher shell is a direct child of the same Codex process.
     // For a standalone console only that exact PowerShell session can be used.
     static bool Peer(int id, int owner, bool client)
@@ -49,12 +96,18 @@ sealed class SkydiveSession : TestWindow
         int shell = ProcessParent(id);
         if (!String.Equals(SkydiveBridge.ImagePath(shell), Shell, StringComparison.OrdinalIgnoreCase)) return false;
         if (!client || shell == owner) return true;
-        int launcher = ProcessParent(shell);
-        if (launcher == owner) return true;
-        // -Async adds one copy of the same PowerShell between Codex and its worker.
-        // The launcher stays alive until the controller has created the receipt.
-        return String.Equals(SkydiveBridge.ImagePath(launcher), Shell, StringComparison.OrdinalIgnoreCase)
-            && ProcessParent(launcher) == owner && SkydiveBridge.Birth(launcher) <= SkydiveBridge.Birth(shell);
+        // Allow the launcher, one explicit pwsh -File, and the async shell. Each
+        // intermediate process must be a live, older instance of the same shell.
+        for (int i = 0; i < 3; i++)
+        {
+            int parent = ProcessParent(shell);
+            if (parent == owner) return true;
+            long parentBirth = SkydiveBridge.Birth(parent);
+            if (parentBirth == 0 || parentBirth > SkydiveBridge.Birth(shell) ||
+                !String.Equals(SkydiveBridge.ImagePath(parent), Shell, StringComparison.OrdinalIgnoreCase)) break;
+            shell = parent;
+        }
+        return false;
     }
     static JavaScriptSerializer Serializer() { return new JavaScriptSerializer { MaxJsonLength = 262144, RecursionLimit = 32 }; }
     static string MutexName(string name) { return @"Local\" + name; }
@@ -80,7 +133,8 @@ sealed class SkydiveSession : TestWindow
                 {
                     output.WriteLine(Serializer().Serialize(req));
                     var read = input.ReadLineAsync();
-                    int timeout = task ? req.timeout + req.countdown + req.reconnect * 2 + 150 : 40;
+                    int timeout = task ? req.timeout + Math.Max(req.timeout, req.reconnect) +
+                        req.countdown * 2 + req.reconnect + 240 : 40;
                     if (!read.Wait(TimeSpan.FromSeconds(timeout)) || read.Result == null)
                         throw new IOException("会话没有返回结果。");
                     var reply = Serializer().Deserialize<Result>(read.Result);
@@ -136,7 +190,7 @@ sealed class SkydiveSession : TestWindow
     bool processing, authorizing;
     Task<string> clientLoss;
     NamedPipeServerStream listener;
-    string reason;
+    string reason, closeReason;
 
     bool Expired
     {
@@ -153,6 +207,10 @@ sealed class SkydiveSession : TestWindow
             var w = active;
             return w != null && (w.closing || w.Expired || (w.clientLoss != null && w.clientLoss.IsCompleted));
         }
+    }
+    internal static bool EndRequested
+    {
+        get { return active != null && (active.closing || active.Expired); }
     }
     string State
     {
@@ -180,7 +238,7 @@ sealed class SkydiveSession : TestWindow
         limit = Add(new Label(), "", 24, 195, 477, 30, 14, false);
         limit.ForeColor = Color.FromArgb(74, 94, 120);
         permit = ActionButton("授权测试助手", 24, 237, 225, Blue, Color.White, Approve);
-        end = ActionButton("关闭窗口", 267, 237, 233, Color.FromArgb(228, 235, 244), Ink, delegate { Close(); });
+        end = ActionButton("关闭窗口", 267, 237, 233, Color.FromArgb(228, 235, 244), Ink, delegate { End("user"); });
         // A stray Enter from a full-screen app must not invoke elevation.
         ActiveControl = end;
         RefreshLabels();
@@ -200,11 +258,11 @@ sealed class SkydiveSession : TestWindow
         else
         {
             title.Text = processing ? "测试进行中" : "已授权，可继续测试";
-            info.Text = "可以断开 ToDesk。每轮操作前都有倒计时提醒。\r\nSkydive 断线时会等待恢复，任务不会自动重复发送。\r\n电脑锁屏后需重新授权。";
-            limit.Text = "到期时间 " + expires.Value.ToLocalTime().ToString("MM 月 dd 日 HH:mm") + "。锁屏或关闭此窗口时结束。";
+            info.Text = "测试结束后可继续复用授权。右上角 × 只最小化。\r\n断开 ToDesk 不影响会话，锁屏或注销会结束授权。\r\n如需立即停止，请点“结束授权”。";
+            limit.Text = "授权到期时间 " + expires.Value.ToLocalTime().ToString("MM 月 dd 日 HH:mm");
             permit.Text = "最小化";
             permit.Enabled = true;
-            end.Text = "结束会话";
+            end.Text = "结束授权";
         }
     }
     async void Approve(object sender, EventArgs e)
@@ -227,6 +285,7 @@ sealed class SkydiveSession : TestWindow
                 candidate = null;
                 age.Restart();
                 expires = DateTime.UtcNow.AddMinutes(minutes);
+                Remember("authorized");
             }
         }
         catch (System.ComponentModel.Win32Exception ex)
@@ -242,7 +301,11 @@ sealed class SkydiveSession : TestWindow
             if (!closing)
             {
                 RefreshLabels();
-                if (link != null) WindowState = FormWindowState.Minimized;
+                if (link != null)
+                {
+                    ActiveControl = permit;
+                    WindowState = FormWindowState.Minimized;
+                }
             }
         }
     }
@@ -251,31 +314,50 @@ sealed class SkydiveSession : TestWindow
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        Remember("open");
         SystemEvents.SessionSwitch += Switched;
         timer.Start();
         Listen();
+    }
+    void End(string code)
+    {
+        if (!closing) closeReason = code;
+        closing = true;
+        Close();
     }
     void Switched(object sender, SessionSwitchEventArgs e)
     {
         if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.SessionLogoff)
         {
+            if (!closing) closeReason = "locked";
             closing = true;
             if (IsHandleCreated) BeginInvoke(new Action(Close));
         }
     }
     void Tick(object sender, EventArgs e)
     {
-        if (closing || Expired || ownerBirth == 0 || SkydiveBridge.Birth(owner) != ownerBirth) { Close(); return; }
+        if (closing) { Close(); return; }
+        if (Expired) { End(expires.HasValue ? "expired" : "waiting_expired"); return; }
+        if (ownerBirth == 0 || SkydiveBridge.Birth(owner) != ownerBirth) { End("owner_exit"); return; }
         if (link != null && !processing && !link.IsAlive)
         {
             link.Dispose();
             link = null;
+            expires = null;
+            Remember("helper_exit");
             reason = "助手已经退出。没有自动重发任务或再次请求权限。需要继续时请手动确认。";
             RefreshLabels();
         }
     }
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (!closing && e.CloseReason == CloseReason.UserClosing && link != null && link.IsAlive)
+        {
+            e.Cancel = true;
+            WindowState = FormWindowState.Minimized;
+            return;
+        }
+        if (closeReason == null) closeReason = e.CloseReason == CloseReason.UserClosing ? "user" : "shutdown";
         closing = true;
         if (processing || authorizing)
         {
@@ -284,6 +366,7 @@ sealed class SkydiveSession : TestWindow
             return;
         }
         timer.Stop();
+        Remember(closeReason);
         SystemEvents.SessionSwitch -= Switched;
         if (listener != null) listener.Dispose();
         if (link != null) { link.Dispose(); link = null; }
@@ -302,21 +385,28 @@ sealed class SkydiveSession : TestWindow
 
     async void Listen()
     {
-        try
+        int delay = 250;
+        while (!closing)
         {
-            while (!closing)
+            try
             {
                 listener = new NamedPipeServerStream(address, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous, 4096, 4096, SkydiveTest.LocalAcl());
                 await listener.WaitForConnectionAsync();
                 var pipe = listener;
                 listener = null;
+                delay = 250;
                 Serve(pipe);
+                continue;
             }
-        }
-        catch (Exception ex)
-        {
-            if (!closing) { reason = "本地会话通信失败。" + ex.Message; Close(); }
+            catch (Exception)
+            {
+                if (listener != null) { listener.Dispose(); listener = null; }
+                if (closing) return;
+            }
+            // A transient listener failure must not revoke the independent helper.
+            await Task.Delay(delay);
+            delay = Math.Min(4000, delay * 2);
         }
     }
     async void Serve(NamedPipeServerStream pipe)
@@ -338,8 +428,23 @@ sealed class SkydiveSession : TestWindow
                     if (req == null || req.owner != owner || ownerBirth == 0 || SkydiveBridge.Birth(owner) != ownerBirth) return;
                     var result = new Result();
                     var watch = Stopwatch.StartNew();
-                    if (req.action == "close") { closing = true; result.status = "closed"; }
-                    else if (req.action == "status") result.status = State;
+                    if (req.action == "close") { closeReason = "command"; closing = true; result.status = "closed"; }
+                    else if (req.action == "status")
+                    {
+                        result.status = State;
+                        if (current != null)
+                        {
+                            result.runId = current.runId;
+                            result.replyWindow = current.replyWindow;
+                            result.phase = current.phase;
+                            result.waitReason = current.waitReason;
+                            result.sent = current.sent;
+                            result.sendAttempted = current.sendAttempted;
+                            result.taskId = current.taskId;
+                            result.executionState = current.executionState;
+                            result.reconnectAttempts = current.reconnectAttempts;
+                        }
+                    }
                     else if (req.action != "test") return;
                     else if (processing || authorizing || closing || Expired) { result.status = "busy"; }
                     else if (link == null || !link.IsAlive)

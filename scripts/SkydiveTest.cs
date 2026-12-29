@@ -47,10 +47,15 @@ sealed class Result
     public bool reportReceived { get { return report != null; } }
     internal TaskTicket ticket;
     public string phase;
+    public string replyWindow, waitReason;
+    public bool lateReport;
+    internal readonly Stopwatch replyClock = new Stopwatch();
+    internal bool dispatchAllowed, acknowledged;
     internal RunJournal journal;
     internal void Save(string name)
     {
-        if (journal != null) journal.Save(RunJournal.Root, name);
+        phase = name;
+        if (journal != null) journal.Save(journal.directory, name);
     }
     internal void Receive(string text, string conclusion, string source)
     {
@@ -263,12 +268,6 @@ static class SkydiveTest
             }
             catch
             {
-                if (!req.check)
-                {
-                    result.sendAttempted = true;
-                    result.cleanup = "unconfirmed";
-                    result.Note("通信中断，未能排除任务已发送的可能，请勿重发。");
-                }
                 Dispose();
                 throw;
             }
@@ -285,7 +284,75 @@ static class SkydiveTest
             }
         }
     }
-    static void Exchange(Request req, Result result, ReportWindow form, StreamReader input, StreamWriter output)
+    // A reporting window belongs to the test, not to the lifetime of the UIA worker.
+    // After a transport failure this loop is passive: no retries, no foreground changes,
+    // no Stop or Quit sent to an instance the user may have restarted.
+    internal static void WaitForLateReport(Request req, Result r, ReportWindow form)
+    {
+        if (req.check || !r.sendAttempted || r.reportReceived || r.status == "cancelled" || r.status == "timeout" ||
+            r.taskStore == "ambiguous" || (form == null && r.ticket == null)) return;
+        if (form == null && (r.executionState == "completed" || r.executionState == "user_takeover" ||
+            r.executionState == "failed" || r.executionState == "cancelled" || r.lastNotice == "usage_limit")) return;
+        if (form != null && !form.IsDisposed) form.WaitForReconnect();
+        r.waitReason = r.waitReason ?? r.lastNotice ?? (r.status == "error" ? "unconfirmed" : r.status);
+        r.cleanup = "preserved";
+        r.Save("waiting_reconnect");
+        long poll = 0;
+        while (true)
+        {
+            Application.DoEvents();
+            if (SkydiveSession.EndRequested || form != null && (form.IsDisposed || !form.Visible && form.Verdict == null))
+            {
+                r.status = "cancelled";
+                r.Note("回传窗口或授权会话已关闭，停止等待。");
+                return;
+            }
+            if (form != null && form.Verdict != null)
+            {
+                r.Receive(form.Report, form.Verdict, "window");
+                break;
+            }
+            if (r.replyClock.Elapsed.TotalSeconds >= req.timeout)
+            {
+                r.status = "timeout";
+                r.Note("等待原任务回传已达时限。未重新提交，请核对现场。");
+                return;
+            }
+            if (form == null && r.replyClock.ElapsedMilliseconds >= poll)
+            {
+                poll = r.replyClock.ElapsedMilliseconds + 1000;
+                if (r.ticket.Poll(TaskTicket.Root, r)) break;
+                if (r.taskStore == "ambiguous" || r.executionState == "cancelled" ||
+                    r.executionState == "user_takeover" || r.executionState == "failed") return;
+            }
+            Thread.Sleep(form == null ? 200 : 60);
+        }
+        r.lateReport = true;
+        r.Note("原任务的延迟回传已收到。未重复提交，未操作重连后的浮窗。");
+    }
+    static string Acknowledgment(Result r)
+    {
+        if (r.reportReceived) return "done";
+        if (r.status == "cancelled") return "cancel";
+        if (r.status == "timeout") return "timeout";
+        return r.sendAttempted ? "lost" : "next";
+    }
+    internal static void Exchange(Request req, Result result, ReportWindow form, StreamReader input, StreamWriter output)
+    {
+        try { ExchangeCore(req, result, form, input, output); }
+        catch (Exception ex)
+        {
+            if (!result.dispatchAllowed) throw;
+            result.sendAttempted = true;
+            result.Note("助手通信中断，保留本次回传通道。" + ex.Message);
+            WaitForLateReport(req, result, form);
+            throw;
+        }
+        WaitForLateReport(req, result, form);
+        if (!result.acknowledged) output.WriteLine(Acknowledgment(result));
+        if (result.status == "error" && result.sendAttempted) result.MissingReport();
+    }
+    static void ExchangeCore(Request req, Result result, ReportWindow form, StreamReader input, StreamWriter output)
     {
         var clock = Stopwatch.StartNew();
         bool finishing = false;
@@ -310,6 +377,12 @@ static class SkydiveTest
                         preserve = finishing = true;
                     }
                 }
+                if (result.sendAttempted && SkydiveSession.AbortRequested && !SkydiveSession.EndRequested)
+                {
+                    // Losing the calling shell stops automation. The session can still collect a late report.
+                    result.waitReason = "client_disconnected";
+                    preserve = finishing = true;
+                }
                 if (!preserve && form != null && form.Verdict != null)
                 {
                     result.Receive(form.Report, form.Verdict, "window");
@@ -321,7 +394,7 @@ static class SkydiveTest
                     result.Note("回传窗口被关闭，未收到测试结论。");
                     finishing = true;
                 }
-                else if (!finishing && result.sendAttempted && clock.Elapsed.TotalSeconds > req.timeout)
+                else if (!finishing && result.sendAttempted && result.replyClock.Elapsed.TotalSeconds > req.timeout)
                 {
                     result.status = "timeout";
                     result.Note("等待回传超时，未收到测试结论。");
@@ -329,8 +402,9 @@ static class SkydiveTest
                 }
                 if (finishing)
                 {
-                    if (form != null && !form.IsDisposed) form.Hide();
-                    output.WriteLine(preserve ? "preserve" : result.status == "timeout" ? "timeout" : result.report == null ? "cancel" : "done");
+                    if (!preserve && form != null && !form.IsDisposed) form.Hide();
+                    output.WriteLine(preserve ? "preserve" : Acknowledgment(result));
+                    result.acknowledged = true;
                     result.Save("finishing");
                     clock.Restart();
                 }
@@ -352,9 +426,6 @@ static class SkydiveTest
                 message = input.ReadLineAsync();
                 continue;
             }
-            if (!finishing && (parts[0] == "ready" || parts[0] == "busy" || parts[0] == "setup" || parts[0] == "error" ||
-                parts[0] == "end" || parts[0] == "disconnected"))
-                output.WriteLine(parts[0] == "end" && result.sent ? "lost" : "next");
             switch (parts[0])
             {
                 case "pid": result.skydivePid = Int32.Parse(value); break;
@@ -365,20 +436,26 @@ static class SkydiveTest
                 case "busy": result.status = result.lastNotice ?? "busy"; result.Note(value); return;
                 case "plan":
                     if (finishing) break;
+                    if (result.dispatchAllowed) throw new IOException("本次任务已允许过一次提交。");
                     if (req.evidence.Requested && !req.evidence.Prepare(result))
                     {
                         output.WriteLine("cancel");
+                        result.acknowledged = true;
                         finishing = true;
                         clock.Restart();
                         break;
                     }
                     result.Save("dispatching");
+                    result.dispatchAllowed = true;
+                    result.replyClock.Start();
                     output.WriteLine("go");
                     break;
                 case "attempt":
                     result.submitMethod = value;
                     result.executionState = "unconfirmed";
                     result.sendAttempted = true;
+                    result.replyClock.Start();
+                    if (form != null) form.Armed = true;
                     result.cleanup = "unconfirmed";
                     result.Save("submitted");
                     clock.Restart();
@@ -409,7 +486,6 @@ static class SkydiveTest
                     result.cleanup = value;
                     if (!finishing && result.sendAttempted && result.ticket != null && result.ticket.title)
                         finishing = result.ticket.Poll(TaskTicket.Root, result);
-                    if (!finishing && result.status == "error") result.MissingReport();
                     return;
                 case "error": result.Note(value); return;
                 default: throw new IOException("无法识别助手状态。");
@@ -421,19 +497,31 @@ static class SkydiveTest
     {
         Process.Start(new ProcessStartInfo("codex://skydive") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
     }
-    static bool EnsureWindow(Request req, Result result)
+    internal static bool EnsureWindow(Request req, Result result, ReportWindow form, Func<bool> visible, Action launch)
     {
-        if (SkydiveBridge.HasWindow()) return true;
-        StartWindow();
+        if (visible()) return true;
         var clock = Stopwatch.StartNew();
+        try { launch(); }
+        catch (Exception e) { result.Note("自动唤起失败，可以手动打开 Skydive。" + e.Message); }
         int delay = 200;
-        while (clock.Elapsed.TotalSeconds < req.reconnect)
+        int limit = form == null ? req.reconnect : Math.Max(req.reconnect, req.timeout);
+        while (clock.Elapsed.TotalSeconds < limit)
         {
-            if (SkydiveSession.AbortRequested) { result.status = "cancelled"; return false; }
-            if (SkydiveBridge.HasWindow()) return true;
-            var until = Math.Min(req.reconnect * 1000, clock.ElapsedMilliseconds + delay);
-            while (clock.ElapsedMilliseconds < until && !SkydiveSession.AbortRequested) Pump(50);
-            delay = Math.Min(delay * 2, 3000);
+            if (SkydiveSession.AbortRequested || form != null && (form.IsDisposed || !form.Visible))
+            {
+                result.status = "cancelled";
+                return false;
+            }
+            if (visible()) return true;
+            if (clock.Elapsed.TotalSeconds >= req.reconnect && result.phase != "waiting_launch")
+            {
+                result.waitReason = "not_running";
+                result.Save("waiting_launch");
+            }
+            var until = Math.Min(limit * 1000, clock.ElapsedMilliseconds + delay);
+            while (clock.ElapsedMilliseconds < until && !SkydiveSession.AbortRequested &&
+                (form == null || !form.IsDisposed && form.Visible)) Pump(50);
+            delay = Math.Min(delay * 2, 2000);
             result.reconnectAttempts++;
         }
         result.status = "disconnected";
@@ -463,38 +551,59 @@ static class SkydiveTest
         if (req.evidence.Requested && !req.evidence.Prepare(result)) return;
         result.Save("countdown");
         if (!Warn(req.countdown, result) || SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
-        var cursor = Cursor.Position;
-        req.cursorX = cursor.X;
-        req.cursorY = cursor.Y;
-        if (!EnsureWindow(req, result)) return;
-        if (session == null)
-        {
-            SkydiveBridge.Probe(result);
-            if (result.status != "ready") return;
-            result.status = "error";
-        }
-        if (SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
-        result.ticket = TaskTicket.Capture(TaskTicket.Root, result);
-        bool title = req.replyMode == "Title" || req.json || (req.replyMode == "Auto" && result.ticket != null);
-        if (title && result.ticket == null)
-            throw new IOException("无法只读访问任务库，未发送。可改用 Window 模式。");
+        bool title = req.replyMode == "Title" || req.json ||
+            (req.replyMode == "Auto" && TaskTicket.Capture(TaskTicket.Root, result) != null);
         result.replyMode = req.replyMode = title ? "Title" : "Window";
         string code = Code(req);
-        string scope = req.evidence.window == null ? "" : "只在「" + req.evidence.window + "」窗口执行。";
-        req.task = scope + req.task;
-        if (result.ticket != null)
-        {
-            result.ticket.tag = code;
-            result.ticket.hash = TaskTicket.Digest(Prompt(req.task, code, title, req.json));
-            result.ticket.title = title;
-            result.ticket.json = req.json;
-        }
         using (var form = title ? null : new ReportWindow(code))
-        using (var once = session == null ? new Link() : null)
         {
-            if (form != null) { form.Show(); form.Refresh(); }
-            if (once != null) once.Open(false, Math.Min(480, Math.Max(5, (req.timeout + req.reconnect + 120) / 60 + 1)));
-            (session ?? once).Execute(req, result, form);
+            if (form != null)
+            {
+                form.Show();
+                form.Refresh();
+                result.replyWindow = form.Text;
+            }
+            result.Save("starting_skydive");
+            var before = CountdownWindow.LastInput();
+            if (!EnsureWindow(req, result, form, SkydiveBridge.HasWindow, StartWindow)) return;
+            // A manual start may have taken minutes. Warn again before taking the desktop.
+            if ((result.phase == "waiting_launch" || before != CountdownWindow.LastInput()) &&
+                !Warn(req.countdown, result)) return;
+            if (SkydiveSession.AbortRequested || form != null && !form.Visible)
+            {
+                result.status = "cancelled";
+                return;
+            }
+            var cursor = Cursor.Position;
+            req.cursorX = cursor.X;
+            req.cursorY = cursor.Y;
+            if (session == null)
+            {
+                SkydiveBridge.Probe(result);
+                if (result.status != "ready") return;
+                result.status = "error";
+            }
+            result.ticket = TaskTicket.Capture(TaskTicket.Root, result);
+            if (title && result.ticket == null) throw new IOException("无法只读访问任务库，未发送。可改用 Window 模式。");
+            if (req.evidence.window != null) req.task = "只在「" + req.evidence.window + "」窗口执行。" + req.task;
+            if (result.ticket != null)
+            {
+                result.ticket.tag = code;
+                result.ticket.hash = TaskTicket.Digest(Prompt(req.task, code, title, req.json));
+                result.ticket.title = title;
+                result.ticket.json = req.json;
+            }
+            using (var once = session == null ? new Link() : null)
+            {
+                if (once != null) once.Open(false, Math.Min(480, Math.Max(5, (req.timeout + req.reconnect + 120) / 60 + 1)));
+                try { (session ?? once).Execute(req, result, form); }
+                catch (Exception ex)
+                {
+                    if (!result.sendAttempted) throw;
+                    result.Note("助手连接结束。" + ex.Message);
+                    if (result.status == "error") result.MissingReport();
+                }
+            }
         }
         if (req.evidence.Requested && result.sendAttempted) req.evidence.Verify(result);
         if (result.replyMode == "Window" && result.sendAttempted && result.ticket != null)
@@ -520,10 +629,11 @@ static class SkydiveTest
                 try
                 {
                     req.runId = result.runId;
+                    SkydiveSession.SetCurrent(result);
                     Run(req, result, link);
                 }
                 catch (Exception e) { result.Note(e.Message); }
-                finally { mutex.ReleaseMutex(); }
+                finally { SkydiveSession.SetCurrent(null); mutex.ReleaseMutex(); }
             }
         }
         return result;
@@ -534,7 +644,7 @@ static class SkydiveTest
         if (result.report != null && result.cleanup != (quit ? "quit" : "hidden"))
             result.Note(quit ? "未确认 Skydive 进程按要求退出。" : "未确认浮窗已收起且后台仍在运行。");
         if (result.verification == "pending" && result.status == "passed") result.status = "unverified";
-        result.Save("finished");
+        if (result.phase != null || result.journal != null) result.Save("finished");
     }
     [STAThread]
     internal static int Main(string[] args)
@@ -570,7 +680,7 @@ static class SkydiveTest
                 {
                     Console.WriteLine(Json.Serialize(new {r.runId, r.phase, r.status, r.sendAttempted, r.sent,
                         r.executionState, r.taskStore, r.reportReceived, r.cleanup, r.verified, r.accepted,
-                        r.lastNotice, r.retryCount, r.continueCount, r.recoveryStop}));
+                        r.lastNotice, r.retryCount, r.continueCount, r.recoveryStop, r.replyWindow, r.waitReason, r.lateReport}));
                     return 0;
                 }
                 Console.WriteLine(Json.Serialize(r));
@@ -581,7 +691,11 @@ static class SkydiveTest
             if (request.action == "window") result = SkydiveSession.ShowSession(request);
             else if (!SkydiveSession.TrySend(request, out result))
             {
-                if (request.action == "status" || request.action == "close") result.status = "closed";
+                if (request.action == "status" || request.action == "close")
+                {
+                    result.status = "closed";
+                    SkydiveSession.DescribeClosed(request.owner, result);
+                }
                 else result = Perform(request, null);
             }
             else if (asyncId != null && result.runId != asyncId)
@@ -591,7 +705,8 @@ static class SkydiveTest
             }
         }
         catch (Exception e) { if (result == null) result = new Result(); result.Note(e.Message); }
-        if (result.phase != "finished") Complete(result, expectedCleanup == "quit", watch);
+        if (result.phase != "finished" && (result.session != "busy" || result.journal != null))
+            Complete(result, expectedCleanup == "quit", watch);
         Console.WriteLine(Json.Serialize(result));
         return result.status == "ready" || result.status == "not_running" || result.status == "hidden" ||
             result.status == "closed" || result.status == "waiting_confirmation" || result.status == "authorized" ||
