@@ -14,6 +14,10 @@ using System.Windows.Forms;
 sealed class Request
 {
     public string task { get; set; }
+    public string action { get; set; }
+    public int minutes { get; set; }
+    public int owner { get; set; }
+    public int reconnect { get; set; }
     public bool check { get; set; }
     public bool quit { get; set; }
     public int countdown { get; set; }
@@ -76,7 +80,8 @@ sealed class Result
         if (sent) Note("未收到本次有效回传，请核对 executionState 和 taskStore，勿自动重发。");
     }
     public bool sendAttempted, sent;
-    public int skydivePid;
+    public int skydivePid, reconnectAttempts, sessionPid, helperPid;
+    public string session = "closed", expires;
     public double elapsedSeconds;
     public void Note(string text)
     {
@@ -92,6 +97,7 @@ static class SkydiveTest
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static string PipeName(string runId) { return "SkydiveTest-" + runId; }
+    internal static string Code(Request req) { return req.runId.Substring(0, req.replyMode == "Title" ? 16 : 5).ToUpperInvariant(); }
     internal static string Prompt(string task, string code, bool title, bool json)
     {
         string goal = "请实际操作界面并核对结果，测试范围如下。" +
@@ -119,6 +125,7 @@ static class SkydiveTest
             while (notice.Visible)
             {
                 Pump(40);
+                if (SkydiveSession.AbortRequested) { notice.Close(); break; }
                 notice.Tick();
             }
             if (notice.Ready) return true;
@@ -131,11 +138,32 @@ static class SkydiveTest
     {
         return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     }
-    // The normal controller and the one-shot UI helper authenticate the other process before exchanging text.
-    static int Worker(string id, int parent)
+    // Only the window opened by the user can request elevation. The narrow worker
+    // has one private pipe, accepts no paths or shell commands and exits on EOF.
+    internal static PipeSecurity LocalAcl()
+    {
+        var acl = new PipeSecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
+        acl.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User,
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+        return acl;
+    }
+    internal static void Validate(Request req)
+    {
+        Guid token;
+        if (req == null || !Guid.TryParseExact(req.runId, "N", out token) ||
+            req.retries < 0 || req.retries > 5 || req.continues < 0 || req.continues > 5 ||
+            req.reconnect < 1 || req.reconnect > 600 || req.timeout < 1 || req.timeout > 86400 ||
+            req.countdown < 3 || req.countdown > 30 ||
+            (!req.check && (String.IsNullOrWhiteSpace(req.task) || req.task.Length > 16000 || req.task.Contains("\0"))))
+            throw new ArgumentException("无效的测试参数。");
+    }
+    static int Worker(string id, int parent, int minutes)
     {
         Guid parsed;
-        if (!Guid.TryParseExact(id, "N", out parsed)) return 2;
+        if (!Guid.TryParseExact(id, "N", out parsed) || minutes < 1 || minutes > 480) return 2;
         using (var pipe = new NamedPipeClientStream(".", PipeName(id), PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification))
         {
@@ -144,55 +172,116 @@ static class SkydiveTest
             if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out server) ||
                 server != parent || !String.Equals(SkydiveBridge.ImagePath(server), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
                 return 3;
+            var life = Stopwatch.StartNew();
+            var parentBirth = SkydiveBridge.Birth(parent);
+            if (parentBirth == 0) return 3;
+            // A blocked UI Automation call must not silently keep a privileged process alive.
+            using (var guard = new System.Threading.Timer(delegate {
+                if (life.Elapsed.TotalMinutes >= minutes || SkydiveBridge.Birth(parent) != parentBirth)
+                    Environment.Exit(4);
+            }, null, 1000, 1000))
             using (var output = new StreamWriter(pipe, Utf8, 4096, true) { AutoFlush = true })
             using (var input = new StreamReader(pipe, Utf8, false, 4096, true))
             {
-                var request = Json.Deserialize<Request>(input.ReadLine());
-                new SkydiveBridge().Run(request, input, output);
+                output.WriteLine("connected");
+                string line;
+                SkydiveBridge.Submission prior = null;
+                while ((line = input.ReadLine()) != null)
+                {
+                    var request = Json.Deserialize<Request>(line);
+                    Validate(request);
+                    if (life.Elapsed.TotalMinutes >= minutes) return 4;
+                    var response = input.ReadLineAsync();
+                    var bridge = new SkydiveBridge { TimedOut = prior };
+                    bridge.Run(request, Code(request), ref response, input, output);
+                    // Keep at most the last unreported submission in this worker's memory.
+                    // It cannot be supplied by a request, persisted, or reused after close.
+                    string end = response.GetAwaiter().GetResult();
+                    if (end == null) break;
+                    if (end != "next" && end != "cancel" && end != "done" && end != "timeout" && end != "lost" && end != "preserve") return 5;
+                    if (bridge.Submitted != null) prior = end == "timeout" || end == "lost" ? bridge.Submitted : null;
+                }
             }
         }
         return 0;
     }
-    static void Connect(Request req, Result result, ReportWindow form)
+
+    internal sealed class Link : IDisposable
     {
-        var acl = new PipeSecurity();
-        acl.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, AccessControlType.Allow));
-        using (var pipe = new NamedPipeServerStream(PipeName(result.runId), PipeDirection.InOut, 1,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, acl))
+        NamedPipeServerStream pipe;
+        StreamReader input;
+        StreamWriter output;
+        Process child;
+        long birth;
+        internal int Pid { get { return child == null ? 0 : child.Id; } }
+        internal bool IsAlive
         {
+            get { return pipe != null && pipe.IsConnected && birth != 0 && SkydiveBridge.Birth(Pid) == birth; }
+        }
+        internal void Open(bool elevate, int minutes)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            pipe = new NamedPipeServerStream(PipeName(id), PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, LocalAcl());
             var pending = pipe.BeginWaitForConnection(null, null);
-            var psi = new ProcessStartInfo(Application.ExecutablePath, "--skydive-worker " + result.runId + " " + Process.GetCurrentProcess().Id)
+            var psi = new ProcessStartInfo(Application.ExecutablePath, "--skydive-worker " + id + " " +
+                Process.GetCurrentProcess().Id + " " + minutes)
             {
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
+                UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
                 WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory
             };
-            if (!Admin() && SkydiveBridge.NeedsElevation()) psi.Verb = "runas";
-            using (var helper = Process.Start(psi))
+            if (elevate) psi.Verb = "runas";
+            child = Process.Start(psi);
+            if (child == null) throw new IOException("未能启动本次助手。");
+            var clock = Stopwatch.StartNew();
+            while (!pending.IsCompleted && clock.Elapsed.TotalSeconds < 12) Pump(40);
+            if (!pending.IsCompleted) throw new IOException("助手未能及时连接，未发送任务。");
+            pipe.EndWaitForConnection(pending);
+            int client;
+            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out client) || client != child.Id ||
+                !String.Equals(SkydiveBridge.ImagePath(client), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase) ||
+                (birth = SkydiveBridge.Birth(client)) == 0)
+                throw new IOException("无法核对本次助手进程。");
+            output = new StreamWriter(pipe, Utf8, 4096, true) { AutoFlush = true };
+            input = new StreamReader(pipe, Utf8, false, 4096, true);
+            var hello = input.ReadLineAsync();
+            while (!hello.IsCompleted && clock.Elapsed.TotalSeconds < 14) Pump(30);
+            if (!hello.IsCompleted || hello.GetAwaiter().GetResult() != "connected")
+                throw new IOException("助手握手失败。");
+        }
+        internal void Execute(Request req, Result result, ReportWindow form)
+        {
+            Validate(req);
+            if (!IsAlive) throw new IOException("助手会话已结束。");
+            try
             {
-                var clock = Stopwatch.StartNew();
-                while (!pending.IsCompleted && !helper.HasExited && clock.Elapsed.TotalSeconds < 15) Pump(40);
-                if (!pending.IsCompleted) throw new IOException("Skydive 助手没有就绪，未发送任务。");
-                pipe.EndWaitForConnection(pending);
-                int client;
-                if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out client) || client != helper.Id)
-                    throw new IOException("无法核对本次助手进程。");
-                try
+                output.WriteLine(Json.Serialize(new Request { task = req.task, check = req.check, quit = req.quit,
+                    timeout = req.timeout, cursorX = req.cursorX, cursorY = req.cursorY, replyMode = req.replyMode,
+                    retries = req.retries, continues = req.continues, json = req.json, runId = req.runId,
+                    reconnect = req.reconnect, countdown = req.countdown }));
+                Exchange(req, result, form, input, output);
+            }
+            catch
+            {
+                if (!req.check)
                 {
-                    using (var output = new StreamWriter(pipe, Utf8, 4096, true) { AutoFlush = true })
-                    using (var input = new StreamReader(pipe, Utf8, false, 4096, true))
-                    {
-                        output.WriteLine(Json.Serialize(new Request { task = req.task, check = req.check, quit = req.quit,
-                            timeout = req.timeout, cursorX = req.cursorX, cursorY = req.cursorY, replyMode = req.replyMode,
-                            retries = req.retries, continues = req.continues }));
-                        Exchange(req, result, form, input, output);
-                    }
+                    result.sendAttempted = true;
+                    result.cleanup = "unconfirmed";
+                    result.Note("通信中断，未能排除任务已发送的可能，请勿重发。");
                 }
-                finally
-                {
-                    if (pipe.IsConnected) pipe.Disconnect();
-                    helper.WaitForExit(3500);
-                }
+                Dispose();
+                throw;
+            }
+        }
+        public void Dispose()
+        {
+            if (pipe != null) { pipe.Dispose(); pipe = null; }
+            if (child != null)
+            {
+                var timer = Stopwatch.StartNew();
+                while (birth != 0 && SkydiveBridge.Birth(child.Id) == birth && timer.ElapsedMilliseconds < 1500) Thread.Sleep(35);
+                child.Dispose();
+                child = null;
             }
         }
     }
@@ -226,7 +315,7 @@ static class SkydiveTest
                     result.Receive(form.Report, form.Verdict, "window");
                     finishing = true;
                 }
-                else if (!preserve && form != null && (form.IsDisposed || !form.Visible))
+                else if (!preserve && (SkydiveSession.AbortRequested || form != null && (form.IsDisposed || !form.Visible)))
                 {
                     result.status = "cancelled";
                     result.Note("回传窗口被关闭，未收到测试结论。");
@@ -241,14 +330,14 @@ static class SkydiveTest
                 if (finishing)
                 {
                     if (form != null && !form.IsDisposed) form.Hide();
-                    output.WriteLine(preserve ? "preserve" : result.report == null ? "cancel" : "done");
+                    output.WriteLine(preserve ? "preserve" : result.status == "timeout" ? "timeout" : result.report == null ? "cancel" : "done");
                     result.Save("finishing");
                     clock.Restart();
                 }
             }
             if (!message.IsCompleted)
             {
-                if ((finishing || !result.sendAttempted) && clock.Elapsed.TotalSeconds > 30)
+                if ((finishing || !result.sendAttempted) && clock.Elapsed.TotalSeconds > (finishing || req.check ? 30 : req.reconnect + 30))
                     throw new TimeoutException("助手没有及时响应。请先核对 Skydive 当前状态，不要重复发送。");
                 continue;
             }
@@ -256,18 +345,32 @@ static class SkydiveTest
             if (line == null) throw new IOException("助手意外断开。请核对 Skydive 当前状态。");
             string[] parts = line.Split(new char[] {' '}, 2);
             string value = parts.Length > 1 ? parts[1] : null;
+            if (parts[0] == "wake")
+            {
+                if (!finishing && !result.sendAttempted && !req.check && !SkydiveSession.AbortRequested && !SkydiveBridge.HasWindow())
+                    StartWindow();
+                message = input.ReadLineAsync();
+                continue;
+            }
+            if (!finishing && (parts[0] == "ready" || parts[0] == "busy" || parts[0] == "setup" || parts[0] == "error" ||
+                parts[0] == "end" || parts[0] == "disconnected"))
+                output.WriteLine(parts[0] == "end" && result.sent ? "lost" : "next");
             switch (parts[0])
             {
                 case "pid": result.skydivePid = Int32.Parse(value); break;
+                case "retry": result.reconnectAttempts++; break;
+                case "disconnected": if (!finishing) result.status = "disconnected"; result.Note(value); return;
                 case "ready": result.status = "ready"; result.Note(value); return;
                 case "setup": result.status = "setup_required"; result.Note(value); return;
                 case "busy": result.status = result.lastNotice ?? "busy"; result.Note(value); return;
                 case "plan":
-                    if (finishing) return;
+                    if (finishing) break;
                     if (req.evidence.Requested && !req.evidence.Prepare(result))
                     {
                         output.WriteLine("cancel");
-                        return;
+                        finishing = true;
+                        clock.Restart();
+                        break;
                     }
                     result.Save("dispatching");
                     output.WriteLine("go");
@@ -314,66 +417,84 @@ static class SkydiveTest
             message = input.ReadLineAsync();
         }
     }
-    internal static void EnsureWindow()
+    static void StartWindow()
     {
-        if (SkydiveBridge.HasWindow()) return;
         Process.Start(new ProcessStartInfo("codex://skydive") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
-        var clock = Stopwatch.StartNew();
-        while (clock.Elapsed.TotalSeconds < 15 && !SkydiveBridge.HasWindow()) Pump(150);
-        if (!SkydiveBridge.HasWindow()) throw new InvalidOperationException("未找到 Skydive 窗口。请检查安装或完成首次设置。");
     }
-    static void Run(Request req, Result result)
+    static bool EnsureWindow(Request req, Result result)
+    {
+        if (SkydiveBridge.HasWindow()) return true;
+        StartWindow();
+        var clock = Stopwatch.StartNew();
+        int delay = 200;
+        while (clock.Elapsed.TotalSeconds < req.reconnect)
+        {
+            if (SkydiveSession.AbortRequested) { result.status = "cancelled"; return false; }
+            if (SkydiveBridge.HasWindow()) return true;
+            var until = Math.Min(req.reconnect * 1000, clock.ElapsedMilliseconds + delay);
+            while (clock.ElapsedMilliseconds < until && !SkydiveSession.AbortRequested) Pump(50);
+            delay = Math.Min(delay * 2, 3000);
+            result.reconnectAttempts++;
+        }
+        result.status = "disconnected";
+        result.Note("等待 Skydive 浮窗恢复超时，未发送任务。");
+        return false;
+    }
+    static void Run(Request req, Result result, Link session)
     {
         if (!Environment.UserInteractive) throw new InvalidOperationException("需要已登录且已解锁的交互桌面。");
+        Validate(req);
         if (req.check)
         {
             TaskTicket.Capture(TaskTicket.Root, result);
-            result.skydivePid = SkydiveBridge.Target();
-            if (result.skydivePid == 0)
-            {
-                result.status = "not_running";
-                result.Note("Skydive 尚未运行。正式测试时会尝试唤起。");
-                return;
-            }
-            if (!SkydiveBridge.HasWindow())
-            {
-                result.status = "hidden";
-                result.Note("Skydive 在后台运行，浮窗已收起。正式测试时会重新唤起。");
-                return;
-            }
-            Connect(req, result, null);
+            if (session == null || !SkydiveBridge.HasWindow()) SkydiveBridge.Probe(result);
+            else session.Execute(req, result, null);
             return;
         }
-        if (String.IsNullOrWhiteSpace(req.task) || req.countdown < 3 || req.timeout < 1)
-            throw new ArgumentException("任务内容或等待时间无效。");
+
+        // With no authorized session the ordinary path may work. Never elevate
+        // automatically, including when the app is hidden or starts mid-test.
+        if (session == null && SkydiveBridge.HasWindow())
+        {
+            SkydiveBridge.Probe(result);
+            if (result.status != "ready") return;
+            result.status = "error";
+        }
         if (req.evidence.Requested && !req.evidence.Prepare(result)) return;
         result.Save("countdown");
-        if (!Warn(req.countdown, result)) return;
+        if (!Warn(req.countdown, result) || SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
         var cursor = Cursor.Position;
         req.cursorX = cursor.X;
         req.cursorY = cursor.Y;
-        EnsureWindow();
+        if (!EnsureWindow(req, result)) return;
+        if (session == null)
+        {
+            SkydiveBridge.Probe(result);
+            if (result.status != "ready") return;
+            result.status = "error";
+        }
+        if (SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
         result.ticket = TaskTicket.Capture(TaskTicket.Root, result);
         bool title = req.replyMode == "Title" || req.json || (req.replyMode == "Auto" && result.ticket != null);
         if (title && result.ticket == null)
             throw new IOException("无法只读访问任务库，未发送。可改用 Window 模式。");
         result.replyMode = req.replyMode = title ? "Title" : "Window";
-        string code = result.runId.Substring(0, title ? 16 : 5).ToUpperInvariant();
+        string code = Code(req);
         string scope = req.evidence.window == null ? "" : "只在「" + req.evidence.window + "」窗口执行。";
-        req.task = Prompt(scope + req.task, code, title, req.json);
+        req.task = scope + req.task;
         if (result.ticket != null)
         {
             result.ticket.tag = code;
-            result.ticket.hash = TaskTicket.Digest(req.task);
+            result.ticket.hash = TaskTicket.Digest(Prompt(req.task, code, title, req.json));
             result.ticket.title = title;
             result.ticket.json = req.json;
         }
-        if (title) Connect(req, result, null);
-        else using (var form = new ReportWindow(code))
+        using (var form = title ? null : new ReportWindow(code))
+        using (var once = session == null ? new Link() : null)
         {
-            form.Show();
-            form.Refresh();
-            Connect(req, result, form);
+            if (form != null) { form.Show(); form.Refresh(); }
+            if (once != null) once.Open(false, Math.Min(480, Math.Max(5, (req.timeout + req.reconnect + 120) / 60 + 1)));
+            (session ?? once).Execute(req, result, form);
         }
         if (req.evidence.Requested && result.sendAttempted) req.evidence.Verify(result);
         if (result.replyMode == "Window" && result.sendAttempted && result.ticket != null)
@@ -382,13 +503,46 @@ static class SkydiveTest
             if (result.status == "no_report" && result.executionState == "paused") result.status = "paused";
         }
     }
+    internal static Result Perform(Request req, Link link)
+    {
+        var result = new Result();
+        if (req.runId != null)
+        {
+            result.runId = req.runId;
+            result.journal = RunJournal.Start(RunJournal.Root, result, req.quit);
+        }
+        bool fresh;
+        using (var mutex = new Mutex(true, @"Local\Codex.SkydiveTest.Desktop", out fresh))
+        {
+            if (!fresh) { result.status = "busy"; result.Note("本桌面已有一项 Skydive 测试在运行。"); }
+            else
+            {
+                try
+                {
+                    req.runId = result.runId;
+                    Run(req, result, link);
+                }
+                catch (Exception e) { result.Note(e.Message); }
+                finally { mutex.ReleaseMutex(); }
+            }
+        }
+        return result;
+    }
+    internal static void Complete(Result result, bool quit, Stopwatch watch)
+    {
+        result.elapsedSeconds = Math.Round(watch.Elapsed.TotalSeconds, 1);
+        if (result.report != null && result.cleanup != (quit ? "quit" : "hidden"))
+            result.Note(quit ? "未确认 Skydive 进程按要求退出。" : "未确认浮窗已收起且后台仍在运行。");
+        if (result.verification == "pending" && result.status == "passed") result.status = "unverified";
+        result.Save("finished");
+    }
     [STAThread]
     internal static int Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
-        if (args.Length == 3 && args[0] == "--skydive-worker")
+        if (args.Length == 4 && args[0] == "--skydive-worker")
         {
-            try { return Worker(args[1], Int32.Parse(args[2])); }
+            try { return Worker(args[1], Int32.Parse(args[2]), Int32.Parse(args[3])); }
             catch { return 2; }
         }
         Console.InputEncoding = Console.OutputEncoding = Utf8;
@@ -398,6 +552,7 @@ static class SkydiveTest
         string expectedCleanup = "hidden";
         try
         {
+            if (Admin()) throw new InvalidOperationException("请用普通权限运行脚本。只有会话窗口能请求单独授权。");
             var request = Json.Deserialize<Request>(Console.In.ReadToEnd());
             if (request.lookup != null)
             {
@@ -421,34 +576,25 @@ static class SkydiveTest
                 Console.WriteLine(Json.Serialize(r));
                 return r.status == "passed" && r.cleanup == (entry.quit ? "quit" : "hidden") ? 0 : 1;
             }
-            if (request.runId != null)
+            if (request.quit) expectedCleanup = "quit";
+            string asyncId = request.runId;
+            if (request.action == "window") result = SkydiveSession.ShowSession(request);
+            else if (!SkydiveSession.TrySend(request, out result))
             {
-                result.runId = request.runId;
+                if (request.action == "status" || request.action == "close") result.status = "closed";
+                else result = Perform(request, null);
+            }
+            else if (asyncId != null && result.runId != asyncId)
+            {
+                result.runId = asyncId;
                 result.journal = RunJournal.Start(RunJournal.Root, result, request.quit);
             }
-            bool fresh;
-            using (var mutex = new Mutex(true, @"Local\Codex.SkydiveTest.Desktop", out fresh))
-            {
-                if (!fresh) { result.status = "busy"; result.Note("本桌面已有一项 Skydive 测试在运行。"); }
-                else
-                {
-                    try
-                    {
-                        if (request.quit) expectedCleanup = "quit";
-                        Run(request, result);
-                    }
-                    finally { mutex.ReleaseMutex(); }
-                }
-            }
         }
-        catch (Exception e) { result.Note(e.Message); }
-        result.elapsedSeconds = Math.Round(watch.Elapsed.TotalSeconds, 1);
-        if (result.report != null && result.cleanup != expectedCleanup)
-            result.Note(expectedCleanup == "quit" ? "未确认 Skydive 进程按要求退出。" : "未确认浮窗已收起且后台仍在运行。");
-        if (result.verification == "pending" && result.status == "passed") result.status = "unverified";
-        result.Save("finished");
+        catch (Exception e) { if (result == null) result = new Result(); result.Note(e.Message); }
+        if (result.phase != "finished") Complete(result, expectedCleanup == "quit", watch);
         Console.WriteLine(Json.Serialize(result));
         return result.status == "ready" || result.status == "not_running" || result.status == "hidden" ||
+            result.status == "closed" || result.status == "waiting_confirmation" || result.status == "authorized" ||
             (result.status == "passed" && result.cleanup == expectedCleanup) ? 0 : 1;
     }
 }

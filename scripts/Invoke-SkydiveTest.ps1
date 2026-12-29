@@ -27,6 +27,20 @@ param(
     [string]$ControlState,
     [ValidateNotNullOrEmpty()][string]$LogPath,
     [ValidateNotNullOrEmpty()][string]$LogContains,
+    [Parameter(Mandatory, ParameterSetName = 'Open')]
+    [switch]$OpenSession,
+    [Parameter(Mandatory, ParameterSetName = 'SessionStatus')]
+    [switch]$SessionStatus,
+    [Parameter(Mandatory, ParameterSetName = 'Close')]
+    [switch]$CloseSession,
+    [Parameter(Mandatory, ParameterSetName = 'Window', DontShow)]
+    [switch]$SessionWindow,
+    [Parameter(Mandatory, ParameterSetName = 'Window', DontShow)]
+    [int]$OwnerProcessId,
+    [Parameter(ParameterSetName = 'Window')]
+    [Parameter(ParameterSetName = 'Open')]
+    [ValidateRange(5,480)][int]$SessionMinutes = 240,
+    [ValidateRange(1,600)][int]$ReconnectSeconds = 60,
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600,
     [ValidateRange(0,5)][int]$MaxRetries = 2,
     [ValidateRange(0,5)][int]$MaxContinues = 2,
@@ -42,7 +56,8 @@ $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $mode = $PSCmdlet.ParameterSetName
 $lookup = $mode -in 'Status','Result','Wait'
 if ($TaskFile) { $Task = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $TaskFile).Path, $utf8) }
-if ($mode -in 'Text','File' -and [string]::IsNullOrWhiteSpace($Task)) { throw 'Provide a test target and steps.' }
+$isTask = $PSCmdlet.ParameterSetName -in 'Text','File'
+if ($isTask -and [string]::IsNullOrWhiteSpace($Task)) { throw 'Provide a test target and steps.' }
 if ($Task -and $Task.Contains([char]0)) { throw 'NUL is not valid in a test instruction.' }
 if ($Format -eq 'Json' -and $PSBoundParameters.ContainsKey('ReplyMode') -and $ReplyMode -eq 'Window') {
     throw 'JSON requires task title replies. Use -ReplyMode Title.'
@@ -66,13 +81,40 @@ if ($ReportPath) {
     if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($ReportPath))) { throw 'Report folder does not exist.' }
 }
 
+if ($Task -and $Task.Length -gt 16000) { throw 'Keep each test under 16000 characters.' }
+if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Launch the client from a normal PowerShell window. Only the narrow UI helper may request permission.'
+}
+if (-not $SessionWindow) {
+    $parentProcess = (Get-Process -Id $PID).Parent
+    $OwnerProcessId = if ($env:CODEX_THREAD_ID -and $parentProcess.ProcessName -eq 'codex') { $parentProcess.Id } else { $PID }
+}
+if ($OpenSession) {
+    # Leave the ordinary window available for a later ToDesk connection. A check
+    # never requests permission, even if the previous session has already expired.
+    $current = & $PSCommandPath -SessionStatus | ConvertFrom-Json
+    if ($current.status -eq 'closed') {
+        $arguments = '-NoLogo -NoProfile -NonInteractive -File "' + $PSCommandPath + '" -SessionWindow -OwnerProcessId ' + $OwnerProcessId + ' -SessionMinutes ' + $SessionMinutes
+        $windowShell = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -ArgumentList $arguments -PassThru
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 350
+            $current = & $PSCommandPath -SessionStatus | ConvertFrom-Json
+        } while ($current.status -eq 'closed' -and -not $windowShell.HasExited -and $watch.Elapsed.TotalSeconds -lt 12)
+        if ($current.status -eq 'closed') { throw 'The local session window did not start. No Windows approval was requested.' }
+    }
+    $current | ConvertTo-Json -Compress
+    return
+}
+$action = if ($SessionWindow) { 'window' } elseif ($SessionStatus) { 'status' } elseif ($CloseSession) { 'close' } else { 'test' }
 if ($RunWorker) {
     [Console]::InputEncoding = $utf8
     $payload = [Console]::In.ReadToEnd()
 } elseif ($lookup) {
     $payload = @{ runId = (Get-Variable -Name $mode -ValueOnly); lookup = $mode.ToLowerInvariant(); timeout = $TimeoutSeconds } | ConvertTo-Json -Compress
 } else {
-    $request = @{ task = $Task; check = [bool]$Check; countdown = $CountdownSeconds; timeout = $TimeoutSeconds; quit = [bool]$Quit
+    $request = @{ action = $action; owner = $OwnerProcessId; minutes = $SessionMinutes; reconnect = $ReconnectSeconds
+        task = $Task; check = [bool]$Check; countdown = $CountdownSeconds; timeout = $TimeoutSeconds; quit = [bool]$Quit
         evidence = $evidence; retries = $MaxRetries; continues = $MaxContinues
         replyMode = [cultureinfo]::InvariantCulture.TextInfo.ToTitleCase($ReplyMode.ToLowerInvariant()); json = $Format -eq 'Json' }
     if ($Async) { $request.runId = [guid]::NewGuid().ToString('N') }
@@ -132,7 +174,11 @@ try {
 } finally {
     [Console]::OutputEncoding = $oldConsoleEncoding
     $OutputEncoding = $oldOutputEncoding
-    if ([IO.File]::Exists($exe)) { [IO.File]::Delete($exe) }
+    for ($attempt = 0; $attempt -lt 12 -and [IO.File]::Exists($exe); $attempt++) {
+        try { [IO.File]::Delete($exe) }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 150 }
+        catch [UnauthorizedAccessException] { Start-Sleep -Milliseconds 150 }
+    }
     if ([IO.Directory]::Exists($tempDir) -and [IO.Directory]::GetFileSystemEntries($tempDir).Length -eq 0) {
         [IO.Directory]::Delete($tempDir, $false)
     }

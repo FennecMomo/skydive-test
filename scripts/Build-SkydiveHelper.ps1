@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $sources = @('SkydiveTest.cs','SkydiveWindows.cs','SkydiveBridge.cs','SkydiveStore.cs',
-    'SkydiveEvidence.cs','SkydiveRuns.cs','SkydiveRecovery.cs') |
+    'SkydiveEvidence.cs','SkydiveRuns.cs','SkydiveRecovery.cs','SkydiveSession.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 if ($Test) {
     $sources += '/main:Tests'
@@ -11,5 +11,5 @@ if ($Test) {
 }
 $messages = & $compiler /nologo /codepage:65001 /platform:x64 /target:exe /optimize+ "/out:$OutputPath" `
     "/r:$framework\WPF\UIAutomationClient.dll" "/r:$framework\WPF\UIAutomationTypes.dll" "/r:$framework\WPF\WindowsBase.dll" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll $sources
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Security.dll $sources
 if ($LASTEXITCODE -ne 0) { throw ($messages -join [Environment]::NewLine) }

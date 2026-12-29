@@ -20,7 +20,7 @@
 
 适用于 Windows x64、PowerShell 7 和带有 .NET Framework 4.x 编译器的交互式桌面。先在 ChatGPT 桌面应用里完成 [Skydive 设置](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)，确认可以用键盘发送任务。
 
-在 PowerShell 7 中使用 Git 安装到当前用户的全局技能目录。
+在普通权限的 PowerShell 7 中使用 Git 安装到当前用户的全局技能目录。
 
 ```powershell
 $base = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
@@ -38,7 +38,18 @@ git clone https://github.com/FennecMomo/skydive-test.git "$skill"
 3. **实际操作**。Skydive 会看到当前屏幕，并使用鼠标和键盘。请提前收好敏感窗口，尽量使用模拟数据，避免并行操作桌面。
 4. **回传与收尾**。默认在本次编号对应的窗口填写详细报告，也可以把短结果写入任务标题。助手收到报告后尝试收起浮窗，保留后台。遇到其他任务、草稿或未解决的提示时保留现场。
 
-助手按次临时编译。普通权限无法访问 Skydive 控件时，会请求 Windows 以管理员身份启动专用助手。被测软件仍以原有权限运行。请在批准前审阅 [助手代码](scripts/SkydiveBridge.cs)。首次配置、登录和权限确认由使用者完成。
+## 何时需要授权
+
+先运行 `-Check`。返回 `ready` 时可以直接发送任务。若返回 `needs_authorization`，请在同一个 PowerShell 窗口运行以下命令。
+
+```powershell
+$run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
+& $run -OpenSession
+```
+
+打开「Skydive 测试会话」后，只有你点击「授权测试助手」才会弹出 Windows 权限提示。请核对程序名为 `SkydiveTest.exe` 后亲自确认。可以提前查看[会话代码](scripts/SkydiveSession.cs)和[浮窗操作代码](scripts/SkydiveBridge.cs)。PowerShell 和被测软件保持原有权限。
+
+用 `& $run -SessionStatus` 查看状态。显示 `authorized` 后再运行 `& $run -Check`，确认控件可用。授权可在同一会话中复用，每次任务仍有倒计时。测试结束后运行 `& $run -CloseSession`，再查状态应为 `closed`。锁屏也会结束会话。
 
 ## 命令行
 
@@ -50,7 +61,9 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 
 | 参数 | 用途 |
 |---|---|
-| `-Check` | 查询窗口状态，不发送任务，不启动共享 |
+| `-Check` | 查询窗口状态，不发送任务、不启动共享、不请求授权 |
+| `-OpenSession`、`-SessionStatus`、`-CloseSession` | 分别用于打开、查询或结束本次测试会话 |
+| `-SessionMinutes` | 配合 `-OpenSession` 设置授权有效期，默认 240 分钟，可选 5–480 分钟 |
 | `-Task` 或 `-TaskFile` | 传入文字或 UTF-8 文本文件，二选一 |
 | `-ReplyMode Window` | 默认方式，使用单独回传窗口，适合多步骤长报告 |
 | `-ReplyMode Title` | 仅用本机任务标题回传短结果，无法读库时不发送 |
@@ -65,6 +78,7 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 | `-Status` / `-Result` / `-Wait` | 用异步任务的 `runId` 查看状态、读取报告或等待结束 |
 | `-CountdownSeconds` | 置顶提醒时长，默认 6 秒，可选 3–30 秒 |
 | `-TimeoutSeconds` | 等待回传的时长，默认 600 秒 |
+| `-ReconnectSeconds` | 每次等待连接恢复的时长，默认 60 秒，可选 1–600 秒 |
 | `-ReportPath` | 另存为新 JSON 文件，保留已有文件 |
 | `-Quit` | 正常回传后彻底退出 Skydive。下次启动可能再次出现设置向导 |
 
@@ -116,6 +130,7 @@ Unity 自绘界面可指定 `-LogPath 'D:\Demo\Player.log' -LogContains 'StepCom
 - `verdict` 是回传的原始结论。`verified` 表示独立检查是否满足，未执行检查为 null。若回传通过但独立检查没有确认，`status` 为 `unverified`。独立检查不会把失败改成通过。
 - `status` 为 `passed`、`failed`、`blocked` 时有业务结论。即使进程退出码非零，也应先读取 JSON。上例说明软件用例失败，回传正常。
 - `busy`、`setup_required`、`draft_returned`、`paused`、`user_takeover`、`connection_error`、`usage_limit`、`timeout`、`no_report`、`error` 等都不能作为通过依据。请结合 `detail` 判断是否需要人工处理。
+- 断线或超时后，助手不会自动重发任务。遇到 `disconnected` 或 `unavailable` 时，用 `-Check` 复查。若 `sendAttempted` 为真，先核对现场和报告。若助手识别出上次未回传的原始草稿，请从已确认的进度下发一条新指令。详见[断线后的处理说明](SKILL.md#发送任务)。
 - `cleanup: hidden` 表示浮窗已收起，`cleanup: quit` 表示已确认退出。其他值请结合现场状态核对。
 - 同一桌面一次只执行一个任务。窗口控件会随客户端版本变化。若检测失败，先执行 `-Check` 并确认 Skydive 已完成设置。
 
