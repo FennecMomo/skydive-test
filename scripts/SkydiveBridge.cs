@@ -19,6 +19,16 @@ sealed class SkydiveBridge
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int length);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(int thread, ref ThreadFocus info);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint mode);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")] static extern bool PostMessage(IntPtr h, uint message, IntPtr vk, IntPtr data);
+    [StructLayout(LayoutKind.Sequential)]
+    struct ThreadFocus
+    {
+        internal int size, flags;
+        internal IntPtr active, focus, capture, menu, moveSize, caret;
+        internal int left, top, right, bottom;
+    }
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, KeyInput[] input, int size);
@@ -129,11 +139,15 @@ sealed class SkydiveBridge
     sealed class Frame
     {
         internal IntPtr Host;
-        internal AutomationElement Rest, Edit, Stop, Quit, Hide;
+        internal AutomationElement Rest, Edit, Stop, Quit, Hide, Submit;
+        internal IntPtr SubmitHost;
         internal bool Draft, Active, Menu, Ambiguous, Setup;
+        internal string Notice, ActionName;
+        internal AutomationElement ActionButton;
+        internal IntPtr ActionHost, NoticeHost;
         internal bool HasComposer { get { return Rest != null || Edit != null; } }
         internal bool Working { get { return Stop != null || Active; } }
-        internal bool Busy { get { return Draft || Working || Menu || Ambiguous || Setup; } }
+        internal bool Busy { get { return Draft || Working || Menu || Ambiguous || Setup || Notice != null || ActionButton != null; } }
     }
     static ValuePattern Value(AutomationElement edit) { return (ValuePattern)edit.GetCurrentPattern(ValuePattern.Pattern); }
     static void Click(AutomationElement item)
@@ -155,6 +169,30 @@ sealed class SkydiveBridge
                 var info = e.Current;
                 if (info.IsOffscreen || info.ProcessId != pid) continue;
                 string id = info.AutomationId;
+                if ((id == "Title" || id == "WorkingTitle") && info.ControlType == ControlType.Text)
+                {
+                    string notice = Recovery.Classify(info.Name);
+                    if (notice != null && (state.Notice != notice || state.NoticeHost != h))
+                    {
+                        if (state.Notice != null) state.Ambiguous = true;
+                        state.Notice = notice;
+                        state.NoticeHost = h;
+                    }
+                    if (info.Name == "Working" || info.Name == "正在工作") state.Active = true;
+                }
+                if (id == "Action" && info.ControlType == ControlType.Button)
+                {
+                    if (state.ActionButton != null) state.Ambiguous = true;
+                    state.ActionButton = e;
+                    state.ActionHost = h;
+                    state.ActionName = info.Name;
+                }
+                if (info.ControlType == ControlType.Button && IsSubmit(id, info.Name))
+                {
+                    if (state.Submit != null) state.Ambiguous = true;
+                    state.Submit = e;
+                    state.SubmitHost = h;
+                }
                 if (id == "PageScroll" || id == "Next") state.Setup = true;
                 if (id == "Stop" && info.ControlType == ControlType.Button) state.Stop = e;
                 if (id == "WorkingTitle" || id == "Expand" || id == "Orb" || id == "StopHint") state.Active = true;
@@ -176,6 +214,37 @@ sealed class SkydiveBridge
             }
         }
         return state;
+    }
+    bool Recover(Frame f, string action, Task<string> response, uint stamp)
+    {
+        if (f.ActionButton == null || f.ActionHost != f.NoticeHost || f.Ambiguous || f.Setup || f.Draft || f.Menu)
+            return false;
+        var next = Read();
+        if (!Alive() || next.Ambiguous || next.Setup || next.Draft || next.Menu || next.ActionButton == null ||
+            next.ActionHost != f.ActionHost || next.NoticeHost != f.NoticeHost || next.Notice != f.Notice ||
+            Owner(next.ActionHost) != pid || !next.ActionButton.GetRuntimeId().SequenceEqual(f.ActionButton.GetRuntimeId()) ||
+            Recovery.ActionFor(next.Notice, next.ActionName) != action || !next.ActionButton.Current.IsEnabled ||
+            response.IsCompleted || CountdownWindow.LastInput() != stamp) return false;
+        if (!Recovery.Invoke(next.ActionButton, pid, next.Notice, action)) return false;
+        Send("recover " + action);
+        return true;
+    }
+    internal static bool IsSubmit(string id, string name)
+    {
+        if (id == "Stop" || id == "Close" || id == "Rest" || id == "Action" || id == "Mic") return false;
+        switch ((name ?? "").Trim().ToLowerInvariant())
+        {
+            case "send": case "submit": case "send message": case "submit instruction":
+            case "发送": case "提交": case "发送消息": case "提交指令": return true;
+            default: return false;
+        }
+    }
+    static InvokePattern SendButton(Frame state)
+    {
+        object action;
+        if (state.Submit == null || state.SubmitHost != state.Host ||
+            !state.Submit.TryGetCurrentPattern(InvokePattern.Pattern, out action)) return null;
+        return action as InvokePattern;
     }
     Frame WaitFor(Func<Frame, bool> condition, int milliseconds)
     {
@@ -228,11 +297,29 @@ sealed class SkydiveBridge
             throw new InvalidOperationException("输入框打开后焦点或键鼠状态改变，未继续操作。");
         return stamp;
     }
+    IntPtr FocusHandle(Frame state)
+    {
+        if (!Focused(state)) return IntPtr.Zero;
+        int owner;
+        var thread = GetWindowThreadProcessId(state.Host, out owner);
+        var info = new ThreadFocus { size = Marshal.SizeOf(typeof(ThreadFocus)) };
+        if (owner != pid || thread == 0 || !GetGUIThreadInfo(thread, ref info) || info.active != state.Host ||
+            info.menu != IntPtr.Zero || info.focus == IntPtr.Zero || Owner(info.focus) != pid ||
+            GetAncestor(info.focus, 2) != state.Host) return IntPtr.Zero;
+        return info.focus;
+    }
     bool Dispatch(Frame state, string prompt, Task<string> response)
     {
+        if (state.Busy || !state.HasComposer) throw new InvalidOperationException("提交前窗口状态已变，未发送。");
         var pointer = System.Windows.Forms.Cursor.Position;
-        var editor = Editor(state);
-        uint stamp = AfterFocus(editor, pointer);
+        // An already visible composer can accept UIA input without taking focus.
+        // Never fall back to a global key in that case.
+        bool background = state.Edit != null && !Focused(state) && SendButton(state) != null;
+        var foreground = GetForegroundWindow();
+        var editor = background ? state : Editor(state);
+        uint stamp = background ? CountdownWindow.LastInput() : AfterFocus(editor, pointer);
+        var editorId = editor.Edit.GetRuntimeId();
+        var buttonId = background ? editor.Submit.GetRuntimeId() : null;
         if (response.IsCompleted) return false;
         var field = Value(editor.Edit);
         if (field.Current.IsReadOnly) throw new InvalidOperationException("输入框目前只读，未发送任务。");
@@ -243,13 +330,33 @@ sealed class SkydiveBridge
             field.SetValue(prompt);
             Thread.Sleep(200);
             var ready = Read();
-            if (!Focused(ready) || ready.Host != editor.Host || ready.Stop != null || ready.Active ||
-                Value(ready.Edit).Current.Value != prompt || CountdownWindow.LastInput() != stamp)
+            var button = SendButton(ready);
+            bool target = background
+                ? button != null && buttonId.SequenceEqual(ready.Submit.GetRuntimeId()) && GetForegroundWindow() == foreground
+                : Focused(ready);
+            if (!target || !Alive() || ready.Edit == null || ready.Host != editor.Host || Owner(ready.Host) != pid ||
+                ready.Working || ready.Notice != null || ready.ActionButton != null || ready.Ambiguous || ready.Menu || ready.Setup || !ready.Edit.Current.IsEnabled ||
+                !editorId.SequenceEqual(ready.Edit.GetRuntimeId()) || Value(ready.Edit).Current.Value != prompt ||
+                (ready.Submit != null && (ready.SubmitHost != ready.Host || !ready.Submit.Current.IsEnabled)) ||
+                CountdownWindow.LastInput() != stamp || pointer != System.Windows.Forms.Cursor.Position)
                 throw new InvalidOperationException("文本回读或焦点检查未通过，未发送任务。");
             if (response.IsCompleted) return false;
-            Send("attempt");
-            Key(ready, 13, stamp);
+            IntPtr focus = button == null ? FocusHandle(ready) : IntPtr.Zero;
+            if (CountdownWindow.LastInput() != stamp || new[] { 1, 2, 16, 17, 18, 91, 92 }.Any(k => GetAsyncKeyState(k) < 0))
+                throw new InvalidOperationException("检测到键鼠输入，未发送。");
+            Send("attempt " + (button != null ? background ? "invoke_background" : "invoke" :
+                focus != IntPtr.Zero ? "post_message" : "enter"));
             attempted = true;
+            if (button != null) button.Invoke();
+            else if (focus != IntPtr.Zero)
+            {
+                // Only the verified foreground editor may receive VK_RETURN. Do not retry either message.
+                if (FocusHandle(ready) != focus || CountdownWindow.LastInput() != stamp ||
+                    !PostMessage(focus, 0x100, (IntPtr)13, (IntPtr)0x001C0001) ||
+                    !PostMessage(focus, 0x101, (IntPtr)13, (IntPtr)0xC01C0001L))
+                    throw new InvalidOperationException("未确认定向回车，保留现场，请勿重发。");
+            }
+            else Key(ready, 13, stamp);
             return true;
         }
         finally
@@ -258,7 +365,8 @@ sealed class SkydiveBridge
             if (!attempted && Alive())
             {
                 var current = Read();
-                if (current.Host == editor.Host && current.Edit != null && Value(current.Edit).Current.Value == prompt)
+                if (current.Host == editor.Host && current.Edit != null && !current.Working && !current.Ambiguous &&
+                    editorId.SequenceEqual(current.Edit.GetRuntimeId()) && Value(current.Edit).Current.Value == prompt)
                     Value(current.Edit).SetValue("");
             }
         }
@@ -302,7 +410,7 @@ sealed class SkydiveBridge
     {
         if (!Alive()) return "quit";
         var state = Read();
-        if (state.Draft || state.Ambiguous || state.Menu || state.Setup)
+        if (state.Draft || state.Ambiguous || state.Menu || state.Setup || state.Notice != null || state.ActionButton != null)
         {
             Send("note 窗口含有草稿、额外输入框或菜单，未自动关闭。");
             return "preserved";
@@ -342,7 +450,7 @@ sealed class SkydiveBridge
         catch (ElementNotAvailableException) { /* WinUI may destroy the menu during Invoke. */ }
         return existing.WaitForExit(5000) ? "quit" : "unconfirmed";
     }
-    internal void Run(Request request, string code, StreamReader input, StreamWriter writer)
+    internal void Run(Request request, StreamReader input, StreamWriter writer)
     {
         output = writer;
         try
@@ -356,9 +464,11 @@ sealed class SkydiveBridge
                 Send("setup Skydive 显示设置向导。请先在本机完成设置，再发送任务。本次未发送。");
                 return;
             }
+            if (initial.Notice != null) Send("notice " + initial.Notice);
             if (initial.Busy)
             {
-                Send("busy " + (initial.Draft ? "Skydive 有未发送的草稿，已保留。" : "Skydive 正在工作或菜单已打开，未接管。"));
+                Send("busy " + (initial.Notice != null ? "已有其他任务的提示，未点击或提交。" :
+                    initial.Draft ? "Skydive 有未发送的草稿，已保留。" : "Skydive 正在工作或菜单已打开，未接管。"));
                 return;
             }
             if (!initial.HasComposer)
@@ -367,19 +477,70 @@ sealed class SkydiveBridge
                 return;
             }
             if (request.check) { Send("ready 已识别空闲的 Skydive 输入控件，未发送任务。"); return; }
+            Send("plan");
+            if (input.ReadLine() != "go") return;
             var response = input.ReadLineAsync();
             if (response.IsCompleted) { Send("end untouched"); return; }
             if (System.Windows.Forms.Cursor.Position != new System.Drawing.Point(request.cursorX, request.cursorY))
                 throw new InvalidOperationException("倒计时结束后鼠标位置发生变化，未发送任务。");
-            if (!Dispatch(initial, SkydiveTest.Prompt(request.task, code), response)) { Send("end untouched"); return; }
+            if (!Dispatch(Read(), request.task, response)) { Send("end untouched"); return; }
             var timer = Stopwatch.StartNew();
             bool observed = false, acknowledged = false, working = false, returnedIdle = false;
             long idleSince = -1;
+            uint idleStamp = 0;
+            string notice = null;
+            var recovery = new Recovery(request.retries, request.continues);
+            uint inputStamp = CountdownWindow.LastInput();
+            long restoredAt = -1;
             while (Alive() && timer.Elapsed.TotalSeconds < request.timeout + 3)
             {
                 Frame current;
                 try { current = Read(); }
                 catch (ElementNotAvailableException) { Thread.Sleep(120); continue; }
+                long now = timer.ElapsedMilliseconds;
+                // WinUI can briefly recreate the composer between Working and a connection prompt.
+                // A settled idle period or any fresh desktop input ends ownership of that turn.
+                if (idleSince >= 0 && (now - idleSince >= 1100 || CountdownWindow.LastInput() != idleStamp))
+                    returnedIdle = true;
+                string action = recovery.Decide(current.Notice, current.ActionName, now);
+                if (current.Notice != null && !response.IsCompleted)
+                {
+                    idleSince = -1;
+                    if (current.Notice != notice)
+                    {
+                        notice = current.Notice;
+                        Send("notice " + notice);
+                    }
+                    if (action != null)
+                    {
+                        bool invoked = false;
+                        if (!returnedIdle && now < request.timeout * 1000L && (action == "retry" || action == "continue"))
+                        {
+                            try { invoked = Recover(current, action, response, inputStamp); }
+                            catch (ElementNotAvailableException) { /* An uncertain invocation must not be repeated. */ }
+                            catch (COMException) { }
+                        }
+                        if (!invoked)
+                        {
+                            Send("halt " + (action == "retry" || action == "continue" ? "changed" : action));
+                            Send("end preserved");
+                            return;
+                        }
+                        recovery.Mark(action, now);
+                        restoredAt = now;
+                    }
+                    Thread.Sleep(180);
+                    continue;
+                }
+                if (response.IsCompleted) break;
+                inputStamp = CountdownWindow.LastInput();
+                if (current.Draft && current.Edit != null && !current.Working && timer.ElapsedMilliseconds > 1500 &&
+                    Value(current.Edit).Current.Value == request.task)
+                {
+                    Send("notice draft_returned");
+                    Send("end preserved");
+                    return;
+                }
                 if (current.Working)
                 {
                     if (returnedIdle)
@@ -388,27 +549,30 @@ sealed class SkydiveBridge
                         Send("end preserved");
                         return;
                     }
+                    idleSince = -1;
                     working = true;
                     if (current.Stop != null) observed = true;
                 }
-                else if (working && current.HasComposer && !current.Busy)
+                else if (working && current.HasComposer && !current.Busy && (restoredAt < 0 || now - restoredAt > 1600))
                 {
-                    if (!returnedIdle) idleSince = timer.ElapsedMilliseconds;
-                    returnedIdle = true;
+                    if (idleSince < 0)
+                    {
+                        idleSince = now;
+                        idleStamp = CountdownWindow.LastInput();
+                    }
                     observed = false;
-                    if (!response.IsCompleted && timer.ElapsedMilliseconds - idleSince > 3800)
+                    if (!response.IsCompleted && timer.ElapsedMilliseconds - idleSince > (request.replyMode == "Title" ? 6500 : 3800))
                     {
                         Send("end stopped");
                         return;
                     }
                 }
-                if (!acknowledged && (working || (current.HasComposer && !current.Draft && timer.ElapsedMilliseconds > 600)))
+                if (!acknowledged && (working || (current.HasComposer && !current.Busy && timer.ElapsedMilliseconds > 600)))
                 {
                     Send("sent");
                     acknowledged = true;
                 }
-                if (response.IsCompleted) break;
-                if (!acknowledged && timer.Elapsed.TotalSeconds > 12)
+                if (!acknowledged && now - Math.Max(0, restoredAt) > 12000)
                 {
                     Send("note 未确认 Skydive 接受指令，请核对当前窗口，不要重复发送。");
                     Send("end unconfirmed");
@@ -417,6 +581,18 @@ sealed class SkydiveBridge
                 Thread.Sleep(acknowledged ? 380 : 120);
             }
             bool done = response.Status == TaskStatus.RanToCompletion && response.Result == "done";
+            if (response.Status != TaskStatus.RanToCompletion || response.Result == "preserve" || response.Result == null)
+            {
+                Send("end preserved");
+                return;
+            }
+            if (request.replyMode == "Title" || notice != null && !done)
+            {
+                // A committed result is already final. Never send Stop to a later task.
+                if (!done) { Send("end preserved"); return; }
+                WaitFor(f => !f.Working, 3000);
+                observed = false;
+            }
             Send("end " + Finish(done, observed, request.quit));
         }
         catch (Exception ex)

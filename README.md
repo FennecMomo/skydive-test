@@ -34,9 +34,9 @@ git clone https://github.com/FennecMomo/skydive-test.git "$skill"
 ## 测试时会发生什么
 
 1. **置顶提醒**。屏幕中央默认倒计时 6 秒。移动鼠标或按键会重新计时，也可以点击取消。
-2. **发送指令**。脚本唤起 Skydive，通过 Windows UI Automation 定位输入框，核对草稿、文本和焦点后发送。已有任务、草稿或打开的菜单会阻止接管。
+2. **发送指令**。脚本唤起 Skydive，核对进程、窗口和输入框，写入并回读指令。优先调用同一面板的 UI Automation 发送按钮，没有可用按钮时尝试向已核实的焦点窗口定向发送回车。不能定位子窗口时仍需通过前台检查才会使用模拟按键。选择一种方式后不会再用另一种方式重发。
 3. **实际操作**。Skydive 会看到当前屏幕，并使用鼠标和键盘。请提前收好敏感窗口，尽量使用模拟数据，避免并行操作桌面。
-4. **回传与收尾**。Skydive 在本次编号对应的窗口中填写步骤与结果，选择通过、失败或受阻。助手收到回传后停止本次操作并收起浮窗，保留后台。Codex 读取 JSON 后汇报。
+4. **回传与收尾**。默认在本次编号对应的窗口填写详细报告，也可以把短结果写入任务标题。助手收到报告后尝试收起浮窗，保留后台。遇到其他任务、草稿或未解决的提示时保留现场。
 
 助手按次临时编译。普通权限无法访问 Skydive 控件时，会请求 Windows 以管理员身份启动专用助手。被测软件仍以原有权限运行。请在批准前审阅 [助手代码](scripts/SkydiveBridge.cs)。首次配置、登录和权限确认由使用者完成。
 
@@ -52,10 +52,51 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 |---|---|
 | `-Check` | 查询窗口状态，不发送任务，不启动共享 |
 | `-Task` 或 `-TaskFile` | 传入文字或 UTF-8 文本文件，二选一 |
+| `-ReplyMode Window` | 默认方式，使用单独回传窗口，适合多步骤长报告 |
+| `-ReplyMode Title` | 仅用本机任务标题回传短结果，无法读库时不发送 |
+| `-ReplyMode Auto` | 发送前能读库就用标题，否则用窗口。选定后不切换 |
+| `-Format Json` | 使用标题，要求通过时返回单行 JSON 对象或数组。失败、受阻可用短文字 |
+| `-MaxRetries` / `-MaxContinues` | 本次连接重试和额度提醒继续的独立上限，各默认 2，范围 0–5，0 表示关闭该项 |
+| `-WindowTitle` / `-TargetPid` | 按完整标题和可选进程号绑定唯一可见窗口，配合下列检查 |
+| `-ExpectedText` | 核对该窗口可见控件的名称或值是否与期望文本完全一致 |
+| `-ControlName` / `-ControlState` | 按可访问名称核对唯一控件的状态 |
+| `-LogPath` / `-LogContains` | 在指定的已有 UTF-8 日志中只检查本次新追加的内容 |
+| `-Async` | 启动后台助手，返回本机 `runId`。Skydive 仍使用当前交互桌面 |
+| `-Status` / `-Result` / `-Wait` | 用异步任务的 `runId` 查看状态、读取报告或等待结束 |
 | `-CountdownSeconds` | 置顶提醒时长，默认 6 秒，可选 3–30 秒 |
 | `-TimeoutSeconds` | 等待回传的时长，默认 600 秒 |
 | `-ReportPath` | 另存为新 JSON 文件，保留已有文件 |
 | `-Quit` | 正常回传后彻底退出 Skydive。下次启动可能再次出现设置向导 |
+
+### 短结果与异步查询
+
+以下示例假定已有测试计数器，初值为 0，读数由可访问控件显示。
+
+```powershell
+$job = & $run -Task '只点击一次加一，核对读数为 1。用 JSON 返回数值 n 和按钮名 name。' `
+    -WindowTitle '本地计数测试' -ExpectedText '1' -Format Json -Async | ConvertFrom-Json
+& $run -Status $job.runId
+& $run -Wait $job.runId -TimeoutSeconds 90
+& $run -Result $job.runId
+```
+
+`queued` 只表示后台助手已创建本地记录。等待超时 `wait_timeout` 不会取消后台任务，继续查询同一个编号即可。需要另存报告时，在任务完成后给 `-Result` 加 `-ReportPath`。查询不会重新发送、点击提示或接管桌面。若后台助手意外结束，查询会尝试补取已匹配的标题，不能还原未写入的窗口报告、独立验证或清理动作。
+
+标题通道依赖当前 Windows 客户端的内部存储格式。助手用系统自带的 `winsqlite3.dll` 只读查询用户目录下 `.codex/skydive/tasks` 中的任务库。它记录各库发送前的最大编号，用完整指令的摘要、随机标记和提交编号核对新增记录。不读取其他任务的回答来补缺。标记截断、记录冲突、任务暂停或 JSON 格式错误都不能通过。标题可能留在 Skydive 历史记录里，请只返回简短、非敏感内容。长报告沿用窗口模式。
+
+异步任务的查询记录用 Windows 当前用户的数据保护功能加密，保存在 `%LOCALAPPDATA%\SkydiveTest\Runs`。记录包含报告及匹配凭据，不另外保存原指令或整份日志。启动新异步任务时清理超过 7 天的记录。显式指定的 `-ReportPath` 输出普通 JSON，请自行选择保存位置。
+
+### Retry 和额度提醒
+
+既有草稿、已有提示和其他任务会阻止接管。发送后仅对本次官方浮窗中匹配的连接错误与 Retry、额度暂停与 Continue 或 Resume 执行有限恢复。每次点击前复查按钮、进程和输入活动。同一未消失的提示只调用一次，不再次输入任务。额度已耗尽、购买、升级、权限确认和不明按钮留给用户。重试与继续会消耗正常的账号用量，仍受本次超时限制。
+
+查看 `retryCount`、`continueCount`、`lastNotice`、`recoveryStop` 判断是否尝试过恢复。最后一次提示可能已经解除，以最终状态和实际报告为准。若业务操作不适合自动恢复，可传 `-MaxRetries 0 -MaxContinues 0`。
+
+### 独立核对
+
+控件状态支持 `enabled`、`disabled`、`checked`、`unchecked`、`selected`、`unselected`、`expanded`、`collapsed`、`readonly`、`editable`。助手在发送前复查窗口，如果预期界面条件已经满足，返回 `precondition_matched` 并停止。操作后按同一进程、句柄和窗口标题核对最终状态。控件需要支持相应的 UI Automation 模式。
+
+Unity 自绘界面可指定 `-LogPath 'D:\Demo\Player.log' -LogContains 'StepCompleted=12'`。选择本次操作特有的标记。脚本只查发送后追加的内容，不修改日志。日志被截断、前后衔接不一致、追加超过 4 MiB 或未在核验时限内写入时，可能无法核验。组合使用时所有条件都要满足。最终状态不能证明每个中间步骤均正确。
 
 ### 如何判断结果
 
@@ -70,9 +111,16 @@ $run = Join-Path $skill 'scripts\Invoke-SkydiveTest.ps1'
 }
 ```
 
-- `passed`、`failed`、`blocked` 表示收到测试结论。即使进程退出码非零，也应先读取 JSON。上例说明软件用例失败，回传正常。
-- `busy`、`setup_required`、`cancelled`、`timeout`、`no_report`、`error` 不能作为通过依据。检查 `detail` 和 `sendAttempted`，避免重复发送。
+- `sendAttempted` 表示已尝试发送。`sent` 可以来自浮窗状态变化。`accepted` 要求匹配到任务记录或实际报告。只要尝试过发送，都应先核对原任务，避免重复执行。
+- `executionState` 是执行阶段或任务库状态，`taskStore` 记录匹配情况。`reportSource` 为 `window` 或 `task_title`，`report` 保留回传文本，结构化结果另见 `data`。
+- `verdict` 是回传的原始结论。`verified` 表示独立检查是否满足，未执行检查为 null。若回传通过但独立检查没有确认，`status` 为 `unverified`。独立检查不会把失败改成通过。
+- `status` 为 `passed`、`failed`、`blocked` 时有业务结论。即使进程退出码非零，也应先读取 JSON。上例说明软件用例失败，回传正常。
+- `busy`、`setup_required`、`draft_returned`、`paused`、`user_takeover`、`connection_error`、`usage_limit`、`timeout`、`no_report`、`error` 等都不能作为通过依据。请结合 `detail` 判断是否需要人工处理。
 - `cleanup: hidden` 表示浮窗已收起，`cleanup: quit` 表示已确认退出。其他值请结合现场状态核对。
 - 同一桌面一次只执行一个任务。窗口控件会随客户端版本变化。若检测失败，先执行 `-Check` 并确认 Skydive 已完成设置。
 
-这是独立的社区技能，仓库只包含测试助手及其使用说明。使用 Skydive 需要有相应访问权限的账号，运行时会消耗该账号的用量。
+### 开发验证
+
+`& ./tests/Run.ps1` 使用临时任务库、日志和异步记录，不发送 Skydive 任务。加 `-UI` 会短暂显示独立测试窗口，核对 UI Automation 读数、状态和提示按钮。见[验证记录与待测项](tests/验证记录.md)。
+
+这是独立的社区技能。使用 Skydive 需要有相应访问权限的账号，运行时会消耗该账号的用量。
