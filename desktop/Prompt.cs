@@ -210,7 +210,7 @@ sealed class Prompt
             if(exitAt>0 && time>=exitAt){
                 if(reduced||time-exitAt>=(choice==true?DragonCels.HappyEnd:DragonCels.QuietEnd)){Finish();return;}
                 Frame(time+4,time-exitAt);
-            }else Art.React(mood,time-reactedAt,age,reduced);
+            }else Art.React(exitAt>0?"收势":mood,time-reactedAt,age,reduced);
             return;
         }
         if(!choice.HasValue && time>=(preview?18:120)){Decide(false);return;}
@@ -235,7 +235,7 @@ sealed class Prompt
         timer.Interval=TimeSpan.FromMilliseconds(25);
         timer.Tick+=delegate{
             Advance(clock.Elapsed.TotalSeconds,animate,parent!=null&&parent.HasExited);
-            if(armed||speaking)timer.Interval=TimeSpan.FromMilliseconds(!animate?250:exitAt>0?25:speaking?90:55);
+            if(armed||speaking)timer.Interval=TimeSpan.FromMilliseconds(!animate?250:plain?150:exitAt>0||Art.Moving?30:50);
         };
         timer.Start();
         if(keep&&!preview)View.Dispatcher.BeginInvoke(new Action(ReadMessages));

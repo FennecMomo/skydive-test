@@ -117,11 +117,12 @@ partial class States {
     w=example.View;w.Left=-16000;w.Top=-16000;w.Show();
     example.Advance(4,true,false);example.Decide(true);
     for(int i=0;i<6;i++){
-        example.Advance(4.6+i*2.2,true,false);
+        for(int j=0;j<=19;j++)example.Advance(4+i*2.2+j*.04,true,false);
         Check(!((TextBlock)w.FindName("Speech")).Text.Contains("["),"hidden mood metadata");
-        example.Advance(5.12+i*2.2,true,false);
-        Check(example.Art.Current==new[]{"mood0","mood1","mood3","idle3","mood2","yes2"}[i],"react "+i);
+        example.Advance(4.84+i*2.2,true,false);
+        Check(example.Art.Current==new[]{"mood0","mood1","mood3","idle3","mood2","yes2"}[i],"react "+i+" "+example.Art.Current);
         Save("reaction"+i);
+        for(int j=22;j<55;j++)example.Advance(4+i*2.2+j*.04,true,false);
     }
     w.Close();
     var companion=new Prompt(false,false,true);

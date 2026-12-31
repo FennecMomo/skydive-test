@@ -13,6 +13,9 @@ sealed class DragonCels : FrameworkElement
     const int Size = 627;
     internal const double Ready = 3.94, HappyEnd = 1.95, QuietEnd = 2.73;
     static readonly Dictionary<string,int[]> Anchors = new Dictionary<string,int[]> {
+        {"arm",   new[]{333,578,311,578,333,578,311,578}},
+        {"wing",  new[]{327,589,306,589,327,589,306,589}},
+        {"blink", new[]{322,590,322,590,322,590,322,590}},
         {"mood",  new[]{322,592,322,592,322,592,322,592}},
         {"idle",  new[]{322,590,322,590,322,590,322,590}},
         {"climb", new[]{312,575,312,566,313,578,312,577}},
@@ -45,15 +48,16 @@ sealed class DragonCels : FrameworkElement
         BitmapSource img;
         if (!Images.TryGetValue(name,out img))
         {
-            if(name.StartsWith("mood",StringComparison.Ordinal)){
-                int index=name[4]-'0';
-                img=new CroppedBitmap(Cel("reactions"),new Int32Rect(index%2*Size,index/2*Size,Size,Size));
+            string group=name.Substring(0,name.Length-1);
+            if(group=="mood"||group=="arm"||group=="wing"||group=="blink"){
+                int index=name[name.Length-1]-'0';
+                img=new CroppedBitmap(Cel(group=="mood"?"reactions":group),new Int32Rect(index%2*Size,index/2*Size,Size,Size));
                 img.Freeze();Images.Add(name,img);return img;
             }
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("cel."+name)){
                 if(stream==null) throw new InvalidOperationException("缺少动画帧 "+name);
                 var frame=BitmapFrame.Create(stream,BitmapCreateOptions.IgnoreColorProfile,BitmapCacheOption.OnLoad);
-                int expected=name=="reactions"?2*Size:Size;
+                int expected=Char.IsDigit(name[name.Length-1])?Size:2*Size;
                 if(frame.PixelWidth!=expected || frame.PixelHeight!=expected)throw new InvalidOperationException("动画帧尺寸不符");
                 img=new FormatConvertedBitmap(frame,PixelFormats.Pbgra32,null,0);
                 img.Freeze();
@@ -111,9 +115,10 @@ sealed class DragonCels : FrameworkElement
         if(grip>0){
             Paw(d,palm,Center-grip,l,true,1);Paw(d,palm,Center+grip,r,false,1);
         }else{
-            bool raised=(group=="mood"&&slot<4) || group=="tap" || ((group=="yes" || group=="keys") && slot>=4);
+            bool raised=group=="arm"||(group=="mood"&&slot<4) || group=="tap" || ((group=="yes" || group=="keys") && slot>=4);
             double ax=name=="keys1"?163:name=="keys0"?217:name=="keys3"?208:name=="keys2"?221:223;
             double bx=name=="keys1"?459:name=="keys0"?413:420;
+            if(group=="arm"||group=="wing"){ax=anchor[slot]-99;bx=anchor[slot]+98;}
             Paw(d,palm,left+ax*Scale,-4.4,true,1.015);
             if(!raised)Paw(d,palm,left+bx*Scale,-4.4,false,1.015);
         }
@@ -158,20 +163,17 @@ sealed class DragonCels : FrameworkElement
         public Track(double[] at,string list){times=at;names=list.Split(' ');}
         public string At(double t){int i=0;while(i+1<times.Length && t>=times[i+1])i++;return names[i];}
     }
-    static readonly Track Knock=new Track(new[]{0d,2.05,2.13,2.20,2.30,2.36,2.47,2.54,2.70,2.76,2.88,2.96,3.04,3.11,3.2,3.32,3.48,3.59},
-        "idle0 tap0 keys2 tap1 tap2 tap3 tap2 tap1 tap2 tap3 tap2 tap1 keys2 tap0 idle1 idle0 idle2 idle3");
-    static readonly Track Wait=new Track(new[]{0d,.23,.35,.79,.93,2.06,2.19,3.19,3.38,4.03,4.15},
-        "idle3 keys0 idle3 idle2 idle0 idle1 idle0 idle2 idle3 keys0 idle3");
+    static readonly Track Knock=new Track(new[]{0d,2.05,2.13,2.20,2.30,2.36,2.47,2.54,2.70,2.76,2.88,2.96,3.04,3.11,3.20,3.25,3.29,3.34,3.39,3.44,3.49,3.54,3.60,3.67,3.76},
+        "idle0 tap0 keys2 tap1 tap2 tap3 tap2 tap1 tap2 tap3 tap2 tap1 keys2 tap0 idle0 blink0 blink1 idle1 blink1 blink0 idle0 blink2 idle2 blink3 idle3");
     static readonly Track Bye=new Track(new[]{0d,.20,.37,.45,.52,.64,.71,.81,.88,1.00,1.07,1.15},
         "yes0 yes1 yes2 yes3 keys3 yes3 yes2 yes3 keys3 yes3 yes2 yes1");
     static readonly Track Nod=new Track(new[]{0d,.39,.56,.86,.99,1.205},"no0 no1 no2 no1 no0 no1");
     void Ask(DrawingContext d,double t)
     {
         if(t<2.04){Climb(d,t);return;}
-        double idle=(t-3.93)%5.1;
+        if(t>=3.93){Follow(d,Rest(t-3.93),t,t-3.93,0);return;}
         double kick=Pulse(t,2.405,.106)+Pulse(t,2.8,.102);
-        double bob=idle>0?1.55*(1-Math.Cos(idle*2*Math.PI/2.55)):0;
-        Show(d,idle>0?Wait.At(idle):Knock.At(t),bob+3*kick+3*Pulse(t,3.23,.13),-2*kick);
+        Show(d,Knock.At(t),3*kick+3*Pulse(t,3.23,.13),-2*kick);
         Tap(d,t-2.36);Tap(d,t-2.76);
     }
     static readonly double[,] Sparkles={{108,323,0,11},{146,265,.12,7},{431,352,.28,10},{393,247,.07,8},{127,395,.23,7}};
@@ -250,21 +252,80 @@ sealed class DragonCels : FrameworkElement
         foreach(var w in words)if(text.IndexOf(w,StringComparison.OrdinalIgnoreCase)>=0)return true;
         return false;
     }
+    // Each edge is an actual drawn in-between. Reverse only to the common pose
+    // when a new line arrives mid-gesture. Never crossfade two faces.
+    static readonly Dictionary<string,string> PoseParent=PoseTree();
+    static Dictionary<string,string> PoseTree(){
+        var map=new Dictionary<string,string>();
+        foreach(string route in new[]{
+            "idle0 tap0 arm0 arm1 mood0",
+            "idle0 tap0 keys2 arm2 arm3 mood1",
+            "idle0 tap0 keys2 yes2 yes3 keys3",
+            "idle0 wing0 wing1 mood2",
+            "idle0 wing2 wing3 mood3",
+            "idle0 blink0 blink1 idle1",
+            "idle0 blink2 idle2 blink3 idle3 keys0"
+        }){
+            var cells=route.Split(' ');
+            for(int i=1;i<cells.Length;i++)map[cells[i]]=cells[i-1];
+        }
+        return map;
+    }
+    static string Next(string from,string target){
+        if(from==target)return target;
+        string node=target,up;
+        while(PoseParent.TryGetValue(node,out up)){
+            if(up==from)return node;
+            node=up;
+        }
+        return from!=null&&PoseParent.TryGetValue(from,out up)?up:"idle0";
+    }
+    // Rest is an independent clock, not restarted by every new progress message.
+    static string Rest(double t){
+        double cycle=t%10.6;
+        if(cycle<1.24)return "idle3";
+        if((cycle>2.1&&cycle<2.26)||(cycle>7.4&&cycle<7.55))return "idle1";
+        if(cycle>3.35&&cycle<3.83)return "wing0";
+        if(cycle>5.1&&cycle<6.52)return "idle2";
+        if(cycle>8.5&&cycle<8.91)return "wing0";
+        return "idle0";
+    }
+    double lastStep=-1,phaseStart=-1;
+    string lastMood;
+    internal bool Moving {get;private set;}
+    void Follow(DrawingContext dc,string goal,double clock,double time,double nod){
+        if(clock<lastStep)lastStep=-1;
+        double interval=(goal=="idle1"||Current=="idle1"||Current=="blink1"||Current=="blink0")?.036:.061;
+        string frame=Current;
+        if(frame==null||clock-lastStep>=interval){
+            frame=Next(frame,goal);
+            if(frame!=Current)lastStep=clock;
+        }
+        Moving=frame!=goal;
+        double breath=2.1+1.75*Math.Cos(time*2.23)+.35*Math.Sin(time*4.46);
+        // Keep the paws in screen coordinates while the shoulders settle.
+        Show(dc,frame,breath+nod,.52*Math.Sin(time*1.56));
+    }
     internal void React(string mood,double t,double age,bool reduced){
         if(reduced){Draw(4,null);return;}
-        if(t>2.45||mood=="专注"){Draw(4+age,null);return;}
-        using(var dc=picture.Open()){
-            double beat=Pulse(t,.32,.32);
+        if(mood!=lastMood){phaseStart=age;lastMood=mood;}
+        double since=age-phaseStart;
+        string goal="idle0";
+        if(mood=="专注"||t>2.35)goal=Rest(age+1.6);
+        else if(t<1.64){
             switch(mood){
-                case "思考":Show(dc,t<.12?"tap0":t<.24?"keys2":"mood0",2*beat);break;
-                case "疑惑":Show(dc,t<.14?"keys2":"mood1",3*beat);break;
-                case "发现":
-                    Show(dc,t<.16?"yes0":"mood2",4*Pulse(t,.15,.14));
-                    Spark(dc,Star,Gold,Center+133,261,12*Pulse(t,.54,.49));break;
-                case "开心":Show(dc,t<.17?"yes1":t<.5?"mood2":t<.9?"yes2":"yes1",4*beat);HappyFx(dc,t);break;
-                case "受阻":Show(dc,t<.19?"no0":"mood3",4*Step(t,0,.42));break;
-                default:Show(dc,t<.18?"idle2":t>1.2&&t<1.35?"keys0":"idle3",2*beat);break;
+                case "思考":goal="mood0";break;
+                case "疑惑":goal=since>1.01&&since<1.18?"arm3":"mood1";break;
+                case "发现":goal=since>1.15?"wing1":"mood2";break;
+                case "开心":goal=since>.93&&since<1.15?"yes3":"yes2";break;
+                case "受阻":goal="mood3";break;
+                case "等待":goal="idle3";break;
             }
+        }
+        using(var dc=picture.Open()){
+            Follow(dc,goal,age,age+1.6,1.2*Pulse(since,.36,.32));
+            if(mood=="发现"&&Current=="mood2")Spark(dc,Star,Gold,Center+133,261,12*Pulse(since,.74,.42));
+            if(mood=="开心"&&since>0)HappyFx(dc,since);
         }
     }
     internal void Draw(double t,bool? choice)
