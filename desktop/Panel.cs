@@ -84,7 +84,7 @@ static class PanelApp
     }
 }
 
-sealed class Dashboard
+sealed partial class Dashboard
 {
     internal readonly Window Window=PanelApp.Load<Window>("Panel.xaml");
     T Get<T>(string name) where T:class {return (T)Window.FindName(name);}
@@ -150,7 +150,7 @@ sealed class Dashboard
     List<Row> rows=new List<Row>();
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int value,int n);
 
-    internal Dashboard()
+    internal Dashboard(bool connect=true)
     {
         var icon=BitmapFrame.Create(new Uri(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"Skydive.ico")));
         Window.Icon=icon; Get<Image>("Logo").Source=icon;
@@ -200,6 +200,7 @@ sealed class Dashboard
         B("Reply").Click+=delegate{Navigate("Reply");};
         B("ShowReport").Click+=delegate{if(selection==reportTarget)Navigate("Reply");};
         B("Settings").Click+=delegate{Navigate("Settings");};
+        B("Updates").Click+=delegate{Navigate("Updates");};
         B("New").Click+=delegate{Navigate("New");};
         B("All").Click+=delegate{ChooseProject("");};
         B("EmptyAction").Click+=delegate{if(project!=""||search.Text!=""){search.Clear();ChooseProject("");}else Navigate("New");};
@@ -216,7 +217,7 @@ sealed class Dashboard
             };
         }
         pulse.Tick+=delegate{if(Window.WindowState!=WindowState.Minimized)Refresh(false);};
-        Window.Loaded+=delegate{Refresh(true);pulse.Start();};
+        if(connect)Window.Loaded+=delegate{Refresh(true);pulse.Start();};
         Window.Closed+=delegate{disposed=true;pulse.Stop();};
     }
     void Maximize(){Window.WindowState=Window.WindowState==WindowState.Maximized?WindowState.Normal:WindowState.Maximized;}
@@ -268,6 +269,10 @@ sealed class Dashboard
     void Render()
     {
         if(snapshot==null)return;
+        Window.Title="Skydive Service  v"+S(snapshot,"version");
+        B("Updates").Content="版本更新   v"+S(snapshot,"version");
+        string updatePhase=S(Data(snapshot,"update"),"state");
+        B("Updates").Foreground=Color(updatePhase=="ready"||updatePhase=="available"||updatePhase=="waitingForExit"?"#AD421A":"#32353C");
         bool paused=Flag(snapshot,"paused");
         string auth=S(snapshot,"session"), probe=State(S(snapshot,"skydive"));
         B("Pause").Tag=paused?"\uE768":"\uE769";B("Pause").Content=paused?"恢复调度":"暂停调度";
@@ -277,13 +282,14 @@ sealed class Dashboard
         string authText=auth=="busy"?"助手运行中":State(auth);
         if (auth=="authorized" && DateTime.TryParse(expires,out expiry))authText+=" 至 "+expiry.ToString("HH:mm");
         Label("State",(paused?"调度已暂停":"服务在线")+"    ·    Skydive "+probe+"    ·    "+authText);
-        Label("Location",page=="Authority"?"测试授权":page=="Reply"?"任务回传":page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
+        Label("Location",page=="Updates"?"版本更新":page=="Authority"?"测试授权":page=="Reply"?"任务回传":page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
         Show("Chevron",Browsing);Show("CurrentProject",Browsing);Show("Tools",Browsing);
         Show("Workspace",Browsing);Show("FormPage",!Browsing);
         search.IsEnabled=Browsing;
         Label("CurrentProject",project==""?"全部项目":project);
-        foreach(var name in new[]{"Queue","History","Settings","Reply","Authority"})Highlight(B(name),page==name);
+        foreach(var name in new[]{"Queue","History","Settings","Reply","Authority","Updates"})Highlight(B(name),page==name);
         if(page=="Authority")UpdateAuthority();
+        if(page=="Updates")RefreshUpdates();
         Highlight(B("All"),project=="");
         var jobs=((System.Collections.IEnumerable)snapshot["jobs"]).Cast<Obj>().Select(j=>new Row{Job=j}).ToList();
         var projects=jobs.Select(j=>j.Project).Distinct().ToArray();
@@ -535,6 +541,7 @@ sealed class Dashboard
         var actions=new WrapPanel();
         var mode=Mode(S(cfg,"replyMode"));
         if(page=="Authority")BuildAuthority(actions,cfg);
+        else if(page=="Updates")BuildUpdates(actions);
         else if(page=="Reply")BuildReply(actions);
         else if(page=="New")
         {

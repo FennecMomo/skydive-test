@@ -107,7 +107,7 @@ fn answer(req: Value, scope: &Option<String>) -> Value {
                     )
                 })
                 .unwrap_or("2025-11-25");
-            json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"skydive-service","version":env!("CARGO_PKG_VERSION")},
+            json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"skydive-service","version":crate::update::version()},
  "instructions":"桌面测试须经用户授权。先查 skydive_status，再提交一次。无独立线程时为本对话单独领取 sessionKey。用 taskId 查询或等待，禁止因等待超时重新下发任务。"})
         }
         "ping" => json!({}),

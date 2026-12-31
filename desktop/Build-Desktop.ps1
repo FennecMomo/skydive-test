@@ -1,10 +1,21 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param([Parameter(Mandatory)][string]$OutputDirectory, [string]$Version, [string]$PublicKey, [switch]$Fixture)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $dest=[IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $fx=Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
-& (Join-Path $root 'scripts\Build-SkydiveHelper.ps1') -OutputPath (Join-Path $dest 'SkydiveTest.exe') -Service
+if (!$Version) { $Version= & "$PSScriptRoot\Version.ps1" }
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {throw 'Invalid binary version'}
+$stamp=Join-Path $dest 'AssemblyInfo.cs'
+@"
+using System.Reflection;
+[assembly: AssemblyTitle("Skydive Service")]
+[assembly: AssemblyProduct("Skydive Service")]
+[assembly: AssemblyVersion("$Version")]
+[assembly: AssemblyFileVersion("$Version")]
+[assembly: AssemblyInformationalVersion("$Version")]
+"@ |Set-Content -LiteralPath $stamp -Encoding utf8
+& (Join-Path $root 'scripts\Build-SkydiveHelper.ps1') -OutputPath (Join-Path $dest 'SkydiveTest.exe') -Service -VersionSource $stamp
 
 # Original folded wing icon; encode the high resolution PNG as an ICO entry.
 Add-Type -AssemblyName System.Drawing
@@ -32,7 +43,19 @@ try {
 
 $refs=@("WindowsBase","PresentationCore","PresentationFramework")|ForEach-Object {"/r:$fx\WPF\$_.dll"}
 $resources=@("Panel.xaml","Flight.xaml")|ForEach-Object {"/resource:$PSScriptRoot\$_,$_"}
-& "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePanel.exe" /r:System.Xaml.dll /r:System.Web.Extensions.dll $refs $resources "$PSScriptRoot\Panel.cs"
+& "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePanel.exe" /r:System.Xaml.dll /r:System.Web.Extensions.dll $refs $resources $stamp "$PSScriptRoot\Panel.cs" "$PSScriptRoot\PanelUpdates.cs"
 if($LASTEXITCODE -ne 0){throw 'Cannot build SkydivePanel.exe.'}
-& "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePrompt.exe" /r:System.Xaml.dll $refs "/resource:$PSScriptRoot\Prompt.xaml,Prompt.xaml" "$PSScriptRoot\Prompt.cs"
+$promptResources=& "$PSScriptRoot\PromptResources.ps1"
+& "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePrompt.exe" /r:System.Xaml.dll $refs $stamp $promptResources
 if($LASTEXITCODE -ne 0){throw 'Cannot build SkydivePrompt.exe.'}
+if($PublicKey){
+    $pub=Join-Path $dest 'release.pub'
+    [IO.File]::WriteAllText($pub,$PublicKey,[Text.Encoding]::ASCII)
+    $flags=@()
+    if($Fixture){$flags+='/define:UPDATE_FIXTURE'}
+    $sources=(Get-ChildItem -LiteralPath "$PSScriptRoot\Update" -File -Filter '*.cs').FullName
+    & "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe /nowarn:0649 "/out:$dest\SkydiveService.Update.exe" "/win32icon:$dest\Skydive.ico" "/resource:$pub,release.pub" /r:System.Web.Extensions.dll /r:System.Net.Http.dll /r:System.IO.Compression.dll $flags $stamp $sources
+    if($LASTEXITCODE -ne 0){throw 'Cannot build SkydiveService.Update.exe.'}
+    [IO.File]::Delete($pub)
+}
+[IO.File]::Delete($stamp)

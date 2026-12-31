@@ -13,7 +13,7 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
-class States {
+partial class States {
  static Window w;
  static readonly BindingFlags Flags=BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance;
  static void MouseMove(FrameworkElement b,string action) {
@@ -79,12 +79,19 @@ class States {
     foreach(bool allow in new[]{true,false}){
         var p=OpenPrompt(false);
         var b=allow?p.Allow:p.Deny;
-        p.Advance(2.9,true,false);
+        if(allow){
+            for(int i=0;i<=118;i++){
+                p.Advance(i/30.0,true,false);
+                Check(!p.Allow.IsEnabled,"not enabled until bubble settles");
+                if(i==28||i==46||i==72||i==84||i==111)Save("entry-"+i);
+            }
+        }else p.Advance(3.79,true,false);
         Check(!p.Allow.IsEnabled && !p.Deny.IsEnabled,"blocked during appearance");
         p.Decide(true);
         Check(w.IsVisible && p.ExitCode==20,"early click ignored");
         Save("prompt-disabled");
-        p.Advance(3.25,true,false);
+        p.Advance(4,true,false);
+        Save("ready");
         Check(p.Allow.IsEnabled && p.Deny.IsEnabled,"prompt ready");
         w.UpdateLayout();
         MouseMove(b,"AbsoluteMove");
@@ -94,18 +101,31 @@ class States {
         MouseMove(b,"AbsoluteMove");
         KeyEvent(b,true);Check(b.IsPressed,b.Name+" down");Save(b.Name+"-pressed");
         KeyEvent(b,false);
+        Check(w.IsVisible&&!p.Allow.IsEnabled&&!p.Deny.IsEnabled&&p.ExitCode==20,b.Name+" exits before dispatch");
+        p.Decide(!allow);
+        p.Advance(4.58,true,false);Save(b.Name+"-exit");
+        Check(p.Art.Current==(allow?"keys3":"no2"),"correct exit pose");
+        p.Advance(5.6,true,false);Save(b.Name+"-leave");
+        p.Advance(6.10,true,false);Check(w.IsVisible!=allow,"different exit durations");
+        p.Advance(6.9,true,false);
         Check(!w.IsVisible && p.ExitCode==(allow?10:20),b.Name+" decision");
         p.Decide(!allow);Check(p.ExitCode==(allow?10:20),"immutable decision");
     }
     var preview=OpenPrompt(true);
-    preview.Advance(3.2,true,false);preview.Decide(true);
+    preview.Advance(4,true,false);preview.Decide(true);preview.Advance(6,true,false);
     Check(!w.IsVisible && preview.ExitCode==0,"preview cannot grant");
     var close=OpenPrompt(false);
-    close.Advance(3.2,true,false);w.Close();close.Decide(true);
+    close.Advance(4,true,false);close.Decide(true);w.Close();close.Advance(7,true,false);
     Check(close.ExitCode==20,"closing cannot grant");
     var lost=OpenPrompt(false);
-    lost.Advance(5,true,true);
+    lost.Advance(4,true,false);lost.Decide(true);lost.Advance(5,true,true);
     Check(!w.IsVisible && lost.ExitCode==20,"parent exit");
+    var late=OpenPrompt(false);
+    late.Advance(5,true,false);late.Advance(120,true,false);late.Decide(true);
+    late.Advance(123,true,false);Check(!w.IsVisible&&late.ExitCode==20,"animated timeout");
+    var quick=OpenPrompt(false);
+    quick.Advance(.6,false,false);quick.Decide(true);
+    Check(!w.IsVisible&&quick.ExitCode==10,"no motion decision");
     foreach(bool demo in new[]{true,false}){
         var p=OpenPrompt(demo);
         p.Advance(0,false,false);
@@ -122,6 +142,10 @@ class States {
  try{
  var app=new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
  if(args.Length>1) output=args[1];
+#if CHECK_UPDATES
+ UpdateChecks();app.Shutdown();
+ Console.WriteLine("PASS "+count+" update page checks");return 0;
+#else
  using(var f=File.OpenRead(args[0]))w=(Window)XamlReader.Load(f);
  w.WindowStartupLocation=WindowStartupLocation.Manual;w.Left=-20000;w.Top=-20000;w.ShowActivated=false;w.ShowInTaskbar=false;
  ((UIElement)w.FindName("Empty")).Visibility=Visibility.Collapsed;
@@ -132,7 +156,7 @@ class States {
  ((TextBox)w.FindName("Report")).Text="计数器读数为 1";
  w.Show(); w.UpdateLayout();
  MouseMove(null,"Activate,AbsoluteMove");
- Buttons("Queue","History","Authority","Settings","All","Minimize","Maximize","Close","SideToggle","Refresh","Pause","Inspect","New","Up","Down","Cancel","Copy","ShowReport");
+ Buttons("Queue","History","Authority","Updates","Settings","All","Minimize","Maximize","Close","SideToggle","Refresh","Pause","Inspect","New","Up","Down","Cancel","Copy","ShowReport");
  ((Button)w.FindName("Clear")).Visibility=Visibility.Visible; w.UpdateLayout();
  Buttons("Clear");
  ((Button)w.FindName("Reply")).IsEnabled=true;
@@ -171,8 +195,10 @@ class States {
     gates.Children.Add(b);w.UpdateLayout();Exercise(b);
     Check(b.IsChecked==true && gates.Children.OfType<RadioButton>().Count(x=>x.IsChecked==true)==1,"one mode "+title);
  }
- w.Close();PromptChecks();app.Shutdown();
+ w.Close();PromptChecks();
+ app.Shutdown();
  Console.WriteLine("PASS "+count+" panel and prompt checks");return 0;
+#endif
  }catch(Exception e){Console.WriteLine(e);return 1;}
  }
 }

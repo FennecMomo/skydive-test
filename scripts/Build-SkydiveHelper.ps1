@@ -1,10 +1,11 @@
-param([Parameter(Mandatory)][string]$OutputPath, [switch]$Test, [switch]$Service)
+param([Parameter(Mandatory)][string]$OutputPath, [switch]$Test, [switch]$Service, [string]$VersionSource)
 $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $sources = @('SkydiveTest.cs','SkydiveWindows.cs','SkydiveBridge.cs','SkydiveStore.cs',
     'SkydiveEvidence.cs','SkydiveRuns.cs','SkydiveRecovery.cs','SkydiveSession.cs','ServiceReport.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
+if ($VersionSource) { $sources += $VersionSource }
 if ($Test) {
     $sources += '/main:Tests'
     $sources += Join-Path $PSScriptRoot '..\tests\Tests.cs'

@@ -150,6 +150,7 @@
      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel x:Name="Projects"/></ScrollViewer>
      <StackPanel Grid.Row="2">
       <Button x:Name="Authority" Tag="&#xE72E;" Content="测试授权" Style="{StaticResource Nav}"/>
+      <Button x:Name="Updates" Tag="&#xE895;" Content="版本更新" Style="{StaticResource Nav}"/>
       <Button x:Name="Settings" Tag="&#xE713;" Content="设置" Style="{StaticResource Nav}"/>
      </StackPanel>
     </Grid>

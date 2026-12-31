@@ -33,6 +33,7 @@ struct Runtime {
     needs_auth: bool,
     waiters: Vec<Waiter>,
     exit: bool,
+    updating: bool,
     probes: Vec<Reply>,
     probe_until: Option<Instant>,
     receipt: Option<Receipt>,
@@ -55,6 +56,7 @@ impl Runtime {
             needs_auth: false,
             waiters: vec![],
             exit: false,
+            updating: crate::update::locked(),
             probes: Vec::new(),
             probe_until: None,
             receipt: None,
@@ -88,7 +90,8 @@ impl Runtime {
         Ok(())
     }
     fn summary(&self) -> Value {
-        json!({"service":"online","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"paused":self.q.cfg.paused,"fault":self.q.fault,
+        json!({"service":"online","version":crate::update::version(),"pid":std::process::id(),"paused":self.q.cfg.paused,"fault":self.q.fault,
+ "updating":self.updating,"update":crate::update::state(),
  "session":self.session,"authorizationRequired":self.needs_auth,"expires":self.expires,"skydive":self.probe,
  "remainingSeconds":self.expiry_ms.saturating_sub(now())/1000,"authorizationMessage":self.auth_message,
  "authorizationMessageAt":self.auth_message_at,
@@ -155,6 +158,17 @@ impl Runtime {
         jobs.sort_by_key(|j| std::cmp::Reverse(j.created));
         json!({"total":jobs.len(),"items":jobs.into_iter().skip(offset).take(limit).map(|j|self.q.view(j,false)).collect::<Vec<_>>()})
     }
+    fn update_idle(&mut self) -> bool {
+        self.q.active().is_none()
+            && self.q.next().is_none()
+            && self.session == "closed"
+            && self.probes.is_empty()
+            && self.receipt.is_none()
+            && self
+                .panel
+                .as_mut()
+                .is_none_or(|p| matches!(p.try_wait(), Ok(Some(_))))
+    }
     fn rpc(&mut self, pid: u32, v: Value, reply: &Reply) -> Res<Option<Value>> {
         let op = v["op"].as_str().ok_or("无效命令")?;
         let args = &v["args"];
@@ -166,8 +180,10 @@ impl Runtime {
             .is_some_and(|p| p.id() == pid && matches!(p.try_wait(), Ok(None)));
         let local = pid == 0
             || panel
-            || ipc::process(pid)
-                .is_some_and(|(p, _)| std::env::current_exe().as_ref().ok() == Some(&p));
+            || ipc::process(pid).is_some_and(|(p, _)| {
+                p == dir().join("SkydiveService.exe")
+                    || std::env::current_exe().as_ref().ok() == Some(&p)
+            });
         if op.starts_with("skydive_") && op != "skydive_status" {
             if owner.len() != 64 || !owner.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err("缺少有效的会话凭据".into());
@@ -176,9 +192,46 @@ impl Runtime {
                 return Err("没有可访问的任务".into());
             }
         }
+        if self.updating && !crate::update::locked() {
+            self.updating = false;
+        }
+        if self.updating
+            && !matches!(
+                op,
+                "skydive_status"
+                    | "skydive_result"
+                    | "skydive_task_status"
+                    | "skydive_list"
+                    | "skydive_wait"
+                    | "update-stop"
+                    | "update-commit"
+            )
+        {
+            return Err("正在切换版本，本次未入队，请稍后再试。".into());
+        }
         let response = match op {
+            "update-prepare" if local && crate::update::locked() => {
+                if !self.update_idle() {
+                    return Ok(Some(json!({"busy":true,"pid":std::process::id()})));
+                }
+                if let Some(mut e) = self.engine.take() {
+                    let _ = e.write(json!({"cmd":"exit"}));
+                }
+                self.updating = true;
+                self.summary()
+            }
+            "update-commit" if local && self.updating && crate::update::locked() => {
+                crate::update::reload(v["version"].as_str().ok_or("缺少版本")?)?;
+                self.updating = false;
+                self.summary()
+            }
+            "update-stop" if local && self.updating && crate::update::locked() => {
+                self.exit = true;
+                json!({"stopping":true})
+            }
             "skydive_status" => {
                 if args["refresh"] == true
+                    && !self.updating
                     && self.q.active().is_none()
                     && self.session != "confirming"
                 {
@@ -379,7 +432,11 @@ impl Runtime {
         }
     }
     fn schedule(&mut self) -> Res<()> {
-        if self.q.active().is_some()
+        if self.updating && !crate::update::locked() {
+            self.updating = false;
+        }
+        if self.updating
+            || self.q.active().is_some()
             || self.q.cfg.paused
             || self.q.fault.is_some()
             || self.exit
@@ -560,12 +617,16 @@ pub fn run(mut q: Queue, tx: Tx, rx: Receiver<Event>) -> Res<()> {
         q.fault = Some("缺少桌面执行助手".into());
     }
     let mut s = Runtime::start(q, tx);
+    let mut updates = crate::update::Timer::new();
     let mut cleanup = Instant::now() + Duration::from_secs(3600);
     loop {
         if let Err(e) = s.schedule() {
             s.q.fault = Some(e)
         }
         s.notify();
+        if Instant::now() >= updates.next {
+            updates.poll(s.update_idle());
+        }
         let deadline = s
             .waiters
             .iter()
@@ -573,7 +634,9 @@ pub fn run(mut q: Queue, tx: Tx, rx: Receiver<Event>) -> Res<()> {
             .min()
             .unwrap_or(cleanup)
             .min(cleanup);
-        let deadline = deadline.min(s.probe_until.unwrap_or(cleanup));
+        let deadline = deadline
+            .min(s.probe_until.unwrap_or(cleanup))
+            .min(updates.next);
         let deadline = deadline.min(s.receipt.as_ref().map_or(cleanup, |r| r.until));
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Rpc { pid, v, reply }) => {

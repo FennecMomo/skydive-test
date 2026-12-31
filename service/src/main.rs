@@ -8,6 +8,7 @@ mod queue;
 mod scheduler;
 mod store;
 mod tray;
+mod update;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
 type Res<T> = Result<T, String>;
@@ -43,6 +44,9 @@ fn data_dir() -> PathBuf {
         .join(profile())
 }
 fn daemon() -> Res<()> {
+    if update::locked() && std::env::args().nth(1).as_deref() != Some("--update-restart") {
+        return Err("正在切换版本，请稍候。".into());
+    }
     use std::os::windows::fs::OpenOptionsExt;
     let _lock = ipc::lock()?;
     let folder = data_dir();
@@ -79,6 +83,30 @@ fn log(message: &str) {
 }
 fn run() -> Res<()> {
     let flag = std::env::args().nth(1).unwrap_or_else(|| "--open".into());
+    if flag == "--version" {
+        println!("{}", update::version());
+        return Ok(());
+    }
+    if flag == "--update-restart" && update::locked() {
+        return daemon();
+    }
+    if matches!(
+        flag.as_str(),
+        "--update-prepare" | "--update-stop" | "--update-commit"
+    ) {
+        if !update::locked() {
+            return Err("更新锁不存在".into());
+        }
+        let value = match ipc::call(json!({"op":&flag[2..],"version":update::version()}), false) {
+            Ok(r) => r,
+            Err(_) if flag == "--update-prepare" && update::offline().is_ok() => {
+                json!({"offline":true})
+            }
+            Err(e) => return Err(e),
+        };
+        println!("{value}");
+        return Ok(());
+    }
     if flag == "--call" {
         let name = std::env::args().nth(2).ok_or("需要指定 MCP 工具名")?;
         let args = ipc::line(&mut std::io::stdin().lock(), 256 * 1024)?;

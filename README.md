@@ -2,16 +2,25 @@
 
 **同一台 Windows 电脑上的多个 Agent 共用一个桌面测试队列。** 服务在用户登录桌面常驻。Codex 或其他 MCP 客户端提交任务后立即获得编号，随后可查询、等待和领取结果。服务按队列顺序串行操作 Skydive。管理窗口提供任务详情、排序、取消、执行历史、授权和设置。
 
-**0.3.0** 把授权管理放进主程序，并提供弹窗请求允许、倒计时提示和鼠标空闲时插入三种投送方式。投送和普通收尾不主动移动系统指针。沿用 0.2.0 的按需唤起和程序内回传。查询授权使用 `skydive_status`，查询任务使用外层 `taskId`。
+**0.4.0** 使用 24 张透明序列帧展示白龙娘的登场、轻拍、眨眼和两种退场。主程序、托盘及 `--version` 显示版本，支持 GitHub Releases 和 ResourceManager 软件更新中心。保留三种投送方式、共享授权和程序内回传。查询授权使用 `skydive_status`，查询任务使用外层 `taskId`。
 
 ## 安装和启动
 
 适用于 Windows x64、PowerShell 7 和已完成[官方 Skydive 设置](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)的交互式桌面。使用 Skydive 会消耗账号用量。管理服务和 MCP 以普通用户身份运行，无需安装系统服务。
 
-1. 解压 `SkydiveService-win-x64.zip`，在解压目录用普通权限 PowerShell 7 运行 `./Install.ps1`。从源码构建见下文。
+1. 完整解压 `SkydiveService.Update-0.4.0.0-win-x64.zip`，在解压目录用普通权限 PowerShell 7 运行 `./Install.ps1`。从旧版升级时先等队列和授权结束并关闭管理窗口。只想看动画可以直接双击 `SkydivePrompt.exe`。
 2. 安装位置为 `%LOCALAPPDATA%\Programs\SkydiveService`。安装器注册 Codex 的 `skydive` MCP 和全局 `skydive-test` 技能，添加开始菜单入口，默认启动托盘。使用 `-NoCodex` 可跳过 Codex 配置，`-NoStart` 暂不启动。登录自启动需自行在设置中开启。
 3. 用开始菜单 **Skydive Service** 或双击 `SkydiveService.exe` 打开管理窗口。关闭管理窗口不结束服务。托盘支持暂停、恢复和退出。暂停只阻止新任务开始，执行中的任务请单独取消。
 4. 新开 Codex 对话，使用 `$skydive-test`。其他 MCP 客户端可将服务器配置为 `SkydiveService.exe --mcp`，使用标准输入输出通信。
+
+### 版本与自动更新
+
+点击左侧 **版本更新** 查看安装版本、上次检查、下载进度和错误信息。可选择自动安装、下载后提醒、仅提醒或暂停。手动检查只查询版本，发现新版后可下载并选择安装并重开。安装前会校验发布签名、清单、版本和包内文件。自动安装等待队列、授权和管理窗口空闲，保留当前用户的队列数据库和配置。调度核心相同的版本热切换组件，核心有变化时会自动重启调度进程，已有 MCP 连接后续请求会重新连接。
+
+- 默认由服务检查 [GitHub Releases](https://github.com/FennecMomo/skydive-test/releases)，启动后按需检查，正常间隔 6 小时。只有推送 Git 提交不会产生发行版。
+- 选择 **ResourceManager** 时，填写软件所在的服务器身份、软件资源编号和准确的资源名称。使用“软件”分类的 ZIP 资源，Git 项目、旧 Skill 和本机服务器绑定号不能替代它。ResourceManager 1.19.0 及以上可管理更新。登记成功后停止独立的 GitHub 定时检查，ResourceManager 暂时离线时仍保留原托管。可在安装时给 `Install.ps1` 传 `-ResourceManagerServerIdentity` 和 `-ResourceManagerItemId`，名称默认 `Skydive Service`。
+
+发布和回退细节见[版本更新说明](docs/版本更新.md)。
 
 ### 管理授权
 
@@ -98,9 +107,9 @@ $svc = Join-Path $env:LOCALAPPDATA 'Programs\SkydiveService\SkydiveService.exe'
 
 管理命令还有 `--background`、`--pause`、`--resume`、`--authorize`、`--end-session` 和 `--exit`。一次性调用可向 `--call skydive_status` 等工具的标准输入传一行 JSON。程序以普通权限运行。
 
-源码构建需 x64 Rust stable、Cargo、对应的 Windows 链接工具、系统 .NET Framework 4.x 和 PowerShell 7。在仓库根目录运行 `./Build-Service.ps1`，生成 `dist/SkydiveService-win-x64.zip`。Cargo 缓存齐全时可传 `-Offline`。正式包无需安装 Rust 或 Python。
+源码构建需 x64 Rust stable、Cargo、对应的 Windows 链接工具、系统 .NET Framework 4.8 和 PowerShell 7。在仓库根目录运行 `./Build-Service.ps1`，生成 `dist/SkydiveService.Update-<四段版本>-win-x64.zip`。Cargo 缓存齐全时可传 `-Offline`。正式包无需安装 Rust 或 Python。
 
-常驻部分使用 Rust 处理托盘、命名管道、MCP、SQLite 和调度。桌面助手使用 .NET Framework 的 UI Automation 和 STA 消息泵。管理界面与小助手使用 WPF，按需加载。小助手的矢量图与动画嵌入 `SkydivePrompt.exe`，空闲时不常驻。执行器没有任务和授权时空闲 90 秒退出。服务的长报告写入主程序，兼容脚本保留 WinForms 回传窗口。管理界面视觉参考 [Arke](https://github.com/Koimsurai/Arke)。
+常驻部分使用 Rust 处理托盘、命名管道、MCP、SQLite 和调度。桌面助手使用 .NET Framework 的 UI Automation 和 STA 消息泵。管理界面与小助手使用 WPF，按需加载。动画原画嵌入 `SkydivePrompt.exe`。角色造型参考 [ZipZipPipe 的白龙娘设定](https://xn--pssy23gqgbz2d718b.com/works/gpt202610170004.html)，序列帧为项目单独生成。执行器没有任务和授权时空闲 90 秒退出。服务的长报告写入主程序，兼容脚本保留 WinForms 回传窗口。管理界面视觉参考 [Arke](https://github.com/Koimsurai/Arke)。
 
 在 `service` 下用 `cargo test --locked` 和 `cargo build --locked` 验证与构建调试版。然后从仓库根目录运行 `python tests/service_smoke.py`，以三个独立 MCP 客户端和模拟助手检查排队及恢复。测试不接管桌面。
 

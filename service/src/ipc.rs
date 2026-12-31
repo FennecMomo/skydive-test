@@ -162,13 +162,15 @@ fn trusted(pid: u32, server: bool) -> bool {
     if session(pid) != session(std::process::id()) {
         return false;
     }
-    let Some((path, _)) = process(pid) else {
+    let Some((path, birth)) = process(pid) else {
         return false;
     };
     let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
     (file.eq_ignore_ascii_case("SkydiveService.exe")
+        || (path.parent().is_some_and(|p| p == dir())
+            && crate::update::is_retired(file, pid, birth, server))
         || (!server && file.eq_ignore_ascii_case("SkydivePanel.exe")))
         && path.parent().is_some_and(|p| p == dir())
         || std::env::current_exe().is_ok_and(|p| p == path)

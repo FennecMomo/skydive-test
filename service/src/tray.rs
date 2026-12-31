@@ -75,6 +75,7 @@ static SENDER: OnceLock<Tx> = OnceLock::new();
 static CREATED: OnceLock<u32> = OnceLock::new();
 const MSG_TRAY: u32 = WM_APP + 7;
 const MSG_END: u32 = WM_APP + 8;
+const MSG_REFRESH: u32 = WM_APP + 9;
 static HWND_ID: OnceLock<usize> = OnceLock::new();
 fn request(op: &str) -> Res<serde_json::Value> {
     let (reply, rx) = mpsc::channel();
@@ -114,7 +115,10 @@ fn icon(h: HWND, add: bool) {
             if !own {
                 data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION)
             }
-            let tip = wide("Skydive Service · 任务调度");
+            let tip = wide(&format!(
+                "Skydive Service v{} · 任务调度",
+                crate::update::version()
+            ));
             data.szTip[..tip.len()].copy_from_slice(&tip);
             Shell_NotifyIconW(NIM_ADD, &data);
             if own {
@@ -127,6 +131,11 @@ fn icon(h: HWND, add: bool) {
 }
 unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe {
+        if m == MSG_REFRESH {
+            icon(h, false);
+            icon(h, true);
+            return 0;
+        }
         if CREATED.get() == Some(&m) {
             icon(h, true);
             return 0;
@@ -159,8 +168,9 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                     ),
                 };
                 let menu = CreatePopupMenu();
+                let title = format!("Skydive Service v{}", crate::update::version());
                 for (idx, label) in [
-                    "打开管理窗口",
+                    title.as_str(),
                     if paused {
                         "恢复调度"
                     } else {
@@ -209,6 +219,13 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
             return 0;
         }
         DefWindowProcW(h, m, w, l)
+    }
+}
+pub fn refresh() {
+    if let Some(&h) = HWND_ID.get() {
+        unsafe {
+            PostMessageW(h as HWND, MSG_REFRESH, 0, 0);
+        }
     }
 }
 pub fn stop() {
