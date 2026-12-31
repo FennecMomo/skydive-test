@@ -12,6 +12,7 @@ sealed class Evidence
 {
     public string window, expectedText, control, state, logPath, logContains;
     public int targetPid;
+    public long boundHandle, boundBirth;
 
     IntPtr handle;
     int owner;
@@ -20,6 +21,7 @@ sealed class Evidence
     byte[] tail;
 
     internal bool Requested { get { return window != null || logPath != null; } }
+    internal bool HasExpectation { get { return expectedText != null || control != null || logPath != null; } }
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
@@ -49,6 +51,7 @@ sealed class Evidence
         using (var process = Process.GetProcessById(pid))
         {
             long birth = process.StartTime.ToFileTimeUtc();
+            if (boundHandle != 0 && (found.ToInt64() != boundHandle || birth != boundBirth)) return false;
             if (handle != IntPtr.Zero) return handle == found && owner == pid && started == birth;
             handle = found;
             owner = pid;
@@ -123,7 +126,7 @@ sealed class Evidence
                 if (tail.Length != length) throw new IOException("日志长度改变，未发送。");
             }
         }
-        result.verification = "pending";
+        if (HasExpectation) result.verification = "pending";
         return true;
     }
     bool LogMatches()

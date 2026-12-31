@@ -9,3 +9,5 @@
 .vs/
 bin/
 obj/
+/service/target/
+/dist/

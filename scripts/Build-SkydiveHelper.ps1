@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$OutputPath, [switch]$Test)
+param([Parameter(Mandatory)][string]$OutputPath, [switch]$Test, [switch]$Service)
 $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
@@ -8,6 +8,10 @@ $sources = @('SkydiveTest.cs','SkydiveWindows.cs','SkydiveBridge.cs','SkydiveSto
 if ($Test) {
     $sources += '/main:Tests'
     $sources += Join-Path $PSScriptRoot '..\tests\Tests.cs'
+}
+if ($Service) {
+    $sources += '/define:SERVICE'
+    $sources += Join-Path $PSScriptRoot '..\desktop\ServiceEngine.cs'
 }
 $messages = & $compiler /nologo /codepage:65001 /platform:x64 /target:exe /optimize+ "/out:$OutputPath" `
     "/r:$framework\WPF\UIAutomationClient.dll" "/r:$framework\WPF\UIAutomationTypes.dll" "/r:$framework\WPF\WindowsBase.dll" `

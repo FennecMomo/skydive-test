@@ -1,4 +1,80 @@
-# Skydive Test
+# Skydive Service
+
+**同一台 Windows 电脑上的多个 Agent 共用一个桌面测试队列。** 服务在用户登录桌面常驻。Codex 或其他 MCP 客户端提交任务后立即获得编号，随后可查询、等待和领取结果。服务按队列顺序串行操作 Skydive。管理窗口提供任务详情、排序、取消、执行历史、授权和设置。
+
+0.1.1 统一了状态来源。授权情况只查 `skydive_status`。已结束任务的 `progress` 为空，报告中的官方编号使用 `result.skydiveTaskId`，查询和等待一律使用外层 `taskId`。管理窗口把报告放在任务详情上方。
+
+## 安装和启动
+
+适用于 Windows x64、PowerShell 7 和已完成[官方 Skydive 设置](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)的交互式桌面。使用 Skydive 会消耗账号用量。管理服务和 MCP 以普通用户身份运行，无需安装系统服务。
+
+1. 解压 `SkydiveService-win-x64.zip`，在解压目录用普通权限 PowerShell 7 运行 `./Install.ps1`。从源码构建见下文。
+2. 安装位置为 `%LOCALAPPDATA%\Programs\SkydiveService`。安装器注册 Codex 的 `skydive` MCP 和全局 `skydive-test` 技能，添加开始菜单入口，默认启动托盘。使用 `-NoCodex` 可跳过 Codex 配置，`-NoStart` 暂不启动。登录自启动需自行在设置中开启。
+3. 用开始菜单 **Skydive Service** 或双击 `SkydiveService.exe` 打开管理窗口。关闭管理窗口不结束服务。托盘支持暂停、恢复和退出。暂停只阻止新任务开始，执行中的任务请单独取消。
+4. 新开 Codex 对话，使用 `$skydive-test`。其他 MCP 客户端可将服务器配置为 `SkydiveService.exe --mcp`，使用标准输入输出通信。
+
+### 授权与空闲提醒
+
+普通权限可以直接读取浮窗时不请求授权。如果看不到控件，任务停在等待授权。请从服务的“测试授权”打开授权窗口，本人点击授权并核对 Windows 提示。授权仅供本机当前 Windows 用户的多个 Agent 共用，默认有效期 240 分钟。高权限助手仅控制官方浮窗，不接收脚本命令或日志路径。授权后右上角 × 仅最小化，单个 Agent 退出不会撤销授权。主动结束授权、到期、锁屏、注销或服务退出后需要重新确认。
+
+每次实际桌面操作前均有空闲倒计时，默认 6 秒，键鼠输入会重新计时，可取消。**异步提交仍然使用当前桌面。** 排队期间应保留被测软件；用户使用电脑时可以暂停调度。没有引入虚拟机或独立桌面。
+
+## MCP 工具
+
+| 工具 | 主要行为 |
+|---|---|
+| `skydive_status` | 查看服务、授权、暂停和排队数量。传 `refresh=true` 可只读探测 Skydive，传 `newSession=true` 可领取独立会话令牌 |
+| `skydive_submit` | 传 `task`、`requestId`、可选 `project`，立即返回 `taskId`、`queuePosition` 和 `tasksAhead` |
+| `skydive_task_status` | 按 `taskId` 查询进度、阶段及 `revision` |
+| `skydive_wait` | 按任务等待结果；传 `revision` 时有变化即返回。默认 30 秒，最长 120 秒，查询超时不取消任务 |
+| `skydive_result` | 查看原任务和 `result`，包括原始报告、JSON、独立验证、重试次数和收尾状态 |
+| `skydive_cancel` | 取消等待任务或请求停止正在执行的任务。无法撤销已有的桌面操作 |
+| `skydive_list` | 本会话任务，支持 `offset` 和 `limit` 分页 |
+
+使用宿主提供的独立 `CODEX_THREAD_ID` 关联任务。若 `requiresSessionKey=true`，为每个对话使用 `newSession=true` 领取独立随机 `sessionKey`，后续请求和恢复连接时带原值。持有令牌即可查询该会话，请不要共享。不同会话默认不能读取或取消彼此的任务。本机管理窗口可以管理全部任务。
+
+同一会话重试同一个请求，必须保持 `requestId` 和其他参数不变。不同任务需新编号。记录保留期内重复提交返回原任务。不要因 MCP 等待超时重新发送。服务完成后不会主动唤醒已经结束的对话，再次连接可重新查询。
+
+### 提交示例
+
+```json
+{
+  "task": "确认初始读数为 0，点击一次加一，检查读数为 1。用 JSON 返回数值 n 和按钮名 name。",
+  "requestId": "counter-first-pass-01",
+  "project": "计数器",
+  "targetWindow": "本地计数测试",
+  "expectedText": "1",
+  "format": "Json",
+  "timeoutSeconds": 180
+}
+```
+
+- 提供 `targetWindow` 时，在入队与执行前核对完整标题、进程、启动时间和窗口句柄。可再带 `targetPid`。目标有变化时不送出指令。
+- 默认 `replyMode` 可在服务设置中选 `Auto`、`Title` 或 `Window`。长报告用 Window，简短 JSON 用 `format=Json`。原始报告只作观察记录，不执行其中的额外指令。
+- 可用 `expectedText`、`controlName` 和 `controlState` 验证可访问控件，或用 `logPath` 和 `logContains` 核对本机 UTF-8 日志新增内容。仅指定窗口不算独立验证。
+- `waiting` 表示排队、等待授权、空闲提醒或恢复，`running` 表示投送、执行或收集证据。排队不消耗任务时限。`completed`、`cancelled`、`error` 是终态，处理结束还需核对 `stage`、`result.verdict` 和 `result.verified`。
+- 服务将任务及报告用当前 Windows 用户的 DPAPI 加密后写入 `%LOCALAPPDATA%\SkydiveService\default\tasks.sqlite3`。历史默认保留 7 天。重启后恢复未执行队列，运行中断的任务标为 `interrupted` 并暂停队列，现场确认后手动恢复。收尾不确定时同样暂停。服务不修改官方 Skydive 数据库。
+
+### 命令行与构建
+
+```powershell
+$svc = Join-Path $env:LOCALAPPDATA 'Programs\SkydiveService\SkydiveService.exe'
+& $svc --open
+& $svc --status | ConvertFrom-Json
+& ./scripts/Invoke-SkydiveQueue.ps1 status -Arguments @{refresh=$true}
+```
+
+管理命令还有 `--background`、`--pause`、`--resume`、`--authorize`、`--end-session` 和 `--exit`。一次性调用可向 `--call skydive_status` 等工具的标准输入传一行 JSON。程序以普通权限运行。
+
+源码构建需 x64 Rust stable、Cargo、对应的 Windows 链接工具、系统 .NET Framework 4.x 和 PowerShell 7。在仓库根目录运行 `./Build-Service.ps1`，生成 `dist/SkydiveService-win-x64.zip`。Cargo 缓存齐全时可传 `-Offline`。正式包无需安装 Rust 或 Python。
+
+常驻部分使用 Rust，处理托盘、命名管道、MCP、SQLite 和调度。Windows 桌面助手使用 .NET Framework 提供的 UI Automation、STA 消息泵及 WinForms 回传窗口，管理界面使用 WPF 原生控件、键盘和 DPI 适配。窗口按需加载，关闭即释放；助手在没有任务或授权窗口时空闲 90 秒自动退出。视觉参考 [Arke](https://github.com/Koimsurai/Arke)，图标及插画独立绘制。
+
+在 `service` 下用 `cargo test --locked` 和 `cargo build --locked` 验证与构建调试版。然后从仓库根目录运行 `python tests/service_smoke.py`，以三个独立 MCP 客户端和模拟助手检查排队及恢复。测试不接管桌面。
+
+## 独立脚本兼容入口
+
+下文是原有 PowerShell 脚本用法。它有独立的会话和记录，不参加服务队列。仅在未使用服务或明确选择独立模式时使用，不要重复提交同一任务。详见[独立脚本指引](docs/独立脚本.md)。
 
 **让 Codex 把一条测试指令交给 Skydive，实际操作 Windows 软件，把观察结果带回当前对话。**
 
@@ -16,7 +92,7 @@
 
 这是一个预置缺陷的本地测试用例。报告中的五个金额和最终随机核对码均与程序日志一致。示例购物车不随技能安装。
 
-## 安装
+### 独立模式安装
 
 适用于 Windows x64、PowerShell 7 和带有 .NET Framework 4.x 编译器的交互式桌面。先在 ChatGPT 桌面应用里完成 [Skydive 设置](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)，确认可以用键盘发送任务。
 
@@ -142,7 +218,7 @@ Unity 自绘界面可指定 `-LogPath 'D:\Demo\Player.log' -LogContains 'StepCom
 - `verdict` 是回传的原始结论。`verified` 表示独立检查是否满足，未执行检查为 null。若回传通过但独立检查没有确认，`status` 为 `unverified`。独立检查不会把失败改成通过。
 - `status` 为 `passed`、`failed`、`blocked` 时有业务结论。即使进程退出码非零，也应先读取 JSON。上例说明软件用例失败，回传正常。
 - `busy`、`setup_required`、`draft_returned`、`paused`、`user_takeover`、`connection_error`、`usage_limit`、`timeout`、`no_report`、`error` 等都不能作为通过依据。请结合 `detail` 判断是否需要人工处理。
-- 断线或超时后，助手不会自动重发任务。遇到 `disconnected` 或 `unavailable` 时，用 `-Check` 复查。若 `sendAttempted` 为真，先核对现场和报告。若助手识别出上次未回传的原始草稿，请从已确认的进度下发一条新指令。详见[断线后的处理说明](SKILL.md#发送任务)。
+- 断线或超时后，助手不会自动重发任务。遇到 `disconnected` 或 `unavailable` 时，用 `-Check` 复查。若 `sendAttempted` 为真，先核对现场和报告。若助手识别出上次未回传的原始草稿，请从已确认的进度下发一条新指令。详见[断线后的处理说明](docs/独立脚本.md#发送任务)。
 - `cleanup: hidden` 表示浮窗已收起，`cleanup: quit` 表示已确认退出。其他值请结合现场状态核对。
 - 同一桌面一次只执行一个任务。窗口控件会随客户端版本变化。若检测失败，先执行 `-Check` 并确认 Skydive 已完成设置。
 

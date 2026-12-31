@@ -55,8 +55,10 @@ sealed class Result
     internal void Save(string name)
     {
         phase = name;
+        if (Progress != null) Progress(this);
         if (journal != null) journal.Save(journal.directory, name);
     }
+    internal Action<Result> Progress;
     internal void Receive(string text, string conclusion, string source)
     {
         sent = true;
@@ -605,17 +607,26 @@ static class SkydiveTest
                 }
             }
         }
-        if (req.evidence.Requested && result.sendAttempted) req.evidence.Verify(result);
+        if (req.evidence.HasExpectation && result.sendAttempted)
+        {
+            result.Save("verifying");
+            req.evidence.Verify(result);
+        }
         if (result.replyMode == "Window" && result.sendAttempted && result.ticket != null)
         {
             result.ticket.RefreshWindow(TaskTicket.Root, result);
             if (result.status == "no_report" && result.executionState == "paused") result.status = "paused";
         }
     }
-    internal static Result Perform(Request req, Link link)
+    internal static Result Perform(Request req, Link link, Action<Result> progress = null)
     {
         var result = new Result();
-        if (req.runId != null)
+        if (progress != null)
+        {
+            result.runId = req.runId;
+            result.Progress = progress;
+        }
+        else if (req.runId != null)
         {
             result.runId = req.runId;
             result.journal = RunJournal.Start(RunJournal.Root, result, req.quit);
@@ -657,6 +668,10 @@ static class SkydiveTest
         }
         Console.InputEncoding = Console.OutputEncoding = Utf8;
         Application.EnableVisualStyles();
+#if SERVICE
+        if (args.Length == 2 && args[0] == "--service-engine" && !Admin())
+            return SkydiveSession.RunEngine(Int32.Parse(args[1]));
+#endif
         var result = new Result();
         var watch = Stopwatch.StartNew();
         string expectedCleanup = "hidden";

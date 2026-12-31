@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 // The visible window and request clients are always unprivileged. The Windows
 // helper sees only a private link to its original parent, never this endpoint.
-sealed class SkydiveSession : TestWindow
+sealed partial class SkydiveSession : TestWindow
 {
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out int pid);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out int pid);
@@ -53,6 +53,7 @@ sealed class SkydiveSession : TestWindow
     }
     void Remember(string code)
     {
+        if (address == null) return;
         try
         {
             string path = LastStatePath(owner);
@@ -204,14 +205,16 @@ sealed class SkydiveSession : TestWindow
     {
         get
         {
+            if (ServiceCancelled) return true;
             var w = active;
             return w != null && (w.closing || w.Expired || (w.clientLoss != null && w.clientLoss.IsCompleted));
         }
     }
     internal static bool EndRequested
     {
-        get { return active != null && (active.closing || active.Expired); }
+        get { return ServiceCancelled || active != null && (active.closing || active.Expired); }
     }
+    internal static bool ServiceCancelled;
     string State
     {
         get
@@ -248,6 +251,16 @@ sealed class SkydiveSession : TestWindow
     {
         if (link == null)
         {
+            if (address == null)
+            {
+                title.Text = authorizing ? "等待 Windows 确认" : "授权本机队列";
+                info.Text = reason ?? "同一 Windows 用户的多个 Agent 将共用测试助手。\r\n仅操作官方浮窗。授权后，队列会在倒计时后执行。\r\n请核对 Windows 提示中的 SkydiveTest.exe。";
+                limit.Text = "有效期 " + minutes + " 分钟，锁屏或注销时结束。";
+                permit.Enabled = !authorizing && !processing;
+                permit.Text = "授权测试助手";
+                end.Text = "关闭窗口";
+                return;
+            }
             title.Text = authorizing ? "等待 Windows 确认" : "准备好后再授权";
             info.Text = reason ?? "点击授权后，请在 Windows 提示中核对 SkydiveTest.exe。\r\n助手只操作官方浮窗，被测软件保留原有权限。\r\n授权本身不会启动测试。";
             limit.Text = "授权后有效 " + (minutes % 60 == 0 ? minutes / 60 + " 小时" : minutes + " 分钟") + "。仅限当前会话，可随时结束。";
@@ -317,7 +330,7 @@ sealed class SkydiveSession : TestWindow
         Remember("open");
         SystemEvents.SessionSwitch += Switched;
         timer.Start();
-        Listen();
+        if (address != null) Listen();
     }
     void End(string code)
     {
