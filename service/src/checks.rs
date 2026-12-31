@@ -24,11 +24,13 @@ fn sending_preferences_round_trip_and_upgrade() {
         for (mode, seconds) in [("Countdown", 1), ("Ask", 6), ("Idle", 600)] {
             q.configure(|s| {
                 s.send_mode = mode.into();
+                s.show_pet = false;
                 s.idle_seconds = seconds;
             })
             .unwrap();
             let cmd = q.next().unwrap().command(&q.cfg);
             assert_eq!(cmd["request"]["sendMode"], mode);
+            assert_eq!(cmd["request"]["showPet"], false);
             assert_eq!(cmd["request"]["idleSeconds"], seconds);
         }
         assert!(q.configure(|c| c.idle_seconds = 0).is_err());
@@ -45,6 +47,7 @@ fn sending_preferences_round_trip_and_upgrade() {
             if saved {
                 let mut old = json!(Settings::default());
                 old.as_object_mut().unwrap().remove("sendMode");
+                old.as_object_mut().unwrap().remove("showPet");
                 old.as_object_mut().unwrap().remove("idleSeconds");
                 old["countdown"] = json!(12);
                 db.write("settings", Some(&serde_json::to_vec(&old).unwrap()))
@@ -52,7 +55,8 @@ fn sending_preferences_round_trip_and_upgrade() {
             }
             drop(db);
             let q = Queue::load(path).unwrap();
-            assert_eq!(q.cfg.send_mode, "Countdown");
+            assert_eq!(q.cfg.send_mode, "Ask");
+            assert!(q.cfg.show_pet);
             assert_eq!(q.cfg.countdown, if saved { 12 } else { 6 });
             assert_eq!(q.cfg.idle_seconds, 6);
         });

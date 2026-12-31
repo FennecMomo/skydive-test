@@ -22,6 +22,7 @@ sealed class Request
     public bool quit { get; set; }
     public int countdown { get; set; }
     public string sendMode { get; set; }
+    public bool showPet { get; set; }
     public int idleSeconds { get; set; }
     public uint inputStamp { get; set; }
     public int timeout { get; set; }
@@ -59,6 +60,7 @@ sealed class Result
     internal void Save(string name)
     {
         phase = name;
+        if (pet!=null)pet.Stage(name);
         if (Progress != null) Progress(this);
         if (journal != null) journal.Save(journal.directory, name);
     }
@@ -95,6 +97,7 @@ sealed class Result
     public int guideSteps;
     public string launchMethod;
     public string sendMode;
+    internal Companion pet;
     public string session = "closed", expires;
     public double elapsedSeconds;
     public void Note(string text)
@@ -114,7 +117,8 @@ static class SkydiveTest
     internal static string Code(Request req) { return req.runId.Substring(0, req.replyMode == "Title" ? 16 : req.replyMode == "Service" ? 8 : 5).ToUpperInvariant(); }
     internal static string Prompt(Request req, string code)
     {
-        return Prompt(req.task,code,req.replyMode == "Title",req.json,req.replyMode == "Service",req.shortcut);
+        string narration=req.showPet?"。操作时请用简短中文多做进度播报。开始、切换步骤和完成关键动作时，若支持向用户发送可见消息，请每次以「【播报】」开头说一句正在做什么或刚看到的结果，限 36 字。不要暴露隐私，不向被测程序输入播报，不为播报新增操作或修改任务标题。最终回传仍严格按以下格式。":"";
+        return Prompt(req.task+narration,code,req.replyMode == "Title",req.json,req.replyMode == "Service",req.shortcut);
     }
     internal static string Prompt(string task, string code, bool title, bool json, bool service = false, bool shortcut = false)
     {
@@ -179,8 +183,15 @@ static class SkydiveTest
         }
         if (result.sendMode!="Ask") throw new ArgumentException("无法识别投送方式，未发送。");
         result.Save("asking");
+        if(req.showPet){
+            result.pet=new Companion(true);
+            var watch=Stopwatch.StartNew();
+            while(!result.pet.Decision.IsCompleted&&!SkydiveSession.AbortRequested&&watch.Elapsed.TotalSeconds<125)Pump(50);
+            if(!SkydiveSession.AbortRequested&&result.pet.Granted)return true;
+            result.Note("本条任务未获得投送许可，未发送。");return false;
+        }
         var start=new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SkydivePrompt.exe"),
-            "--request "+Process.GetCurrentProcess().Id) { UseShellExecute=false };
+            "--plain "+Process.GetCurrentProcess().Id) { UseShellExecute=false };
         using(var prompt=Process.Start(start))
         {
             var clock=Stopwatch.StartNew();
@@ -322,7 +333,7 @@ static class SkydiveTest
                     timeout = req.timeout, cursorX = req.cursorX, cursorY = req.cursorY, replyMode = req.replyMode,
                     retries = req.retries, continues = req.continues, json = req.json, shortcut = req.shortcut, runId = req.runId,
                     reconnect = req.reconnect, countdown = req.countdown, inputStamp = req.inputStamp,
-                    idleSeconds = req.idleSeconds, sendMode = req.sendMode }));
+                    idleSeconds = req.idleSeconds, sendMode = req.sendMode, showPet=req.showPet }));
                 Exchange(req, result, form, input, output);
             }
             catch
@@ -489,6 +500,7 @@ static class SkydiveTest
             }
             switch (parts[0])
             {
+                case "speech": if(!finishing && result.sendAttempted && result.pet!=null)result.pet.Say("voice",value);break;
                 case "pid": result.skydivePid = Int32.Parse(value); break;
                 case "retry": result.reconnectAttempts++; break;
                 case "guide": result.guideSteps++; result.Save("navigating"); break;
@@ -635,6 +647,10 @@ static class SkydiveTest
         }
         if (req.evidence.Requested && !req.evidence.Prepare(result)) return;
         if (!Permit(req,result) || SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
+        if(req.showPet&&result.pet==null) {
+            try{result.pet=new Companion(false);}
+            catch(Exception){result.Note("桌宠未能启动。");}
+        }
         var before = result.sendMode=="Idle" ? req.inputStamp : CountdownWindow.LastInput();
         bool title = req.replyMode == "Title" || req.json ||
             (req.replyMode == "Auto" && TaskTicket.Capture(TaskTicket.Root, result) != null);
@@ -751,7 +767,7 @@ static class SkydiveTest
                     Run(req, result, link);
                 }
                 catch (Exception e) { result.Note(e.Message); }
-                finally { SkydiveSession.SetCurrent(null); mutex.ReleaseMutex(); }
+                finally { if(result.pet!=null)result.pet.End(result);SkydiveSession.SetCurrent(null); mutex.ReleaseMutex(); }
             }
         }
         return result;

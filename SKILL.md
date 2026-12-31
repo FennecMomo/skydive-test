@@ -10,7 +10,7 @@ description: 用户要求用 Skydive 在本机 Windows 桌面实测、验收或�
 ## 使用常驻队列
 
 1. 先调 `skydive_status`，需要只读刷新浮窗状态时传 `refresh=true`。检查不会启动 Skydive 或请求 UAC。若 `requiresSessionKey=true`，仅首次用 `newSession=true` 获取本对话独立的 `sessionKey`，后续每次调用带原值。切勿公开、跨对话复用或每轮重新领取。宿主提供独立 `CODEX_THREAD_ID` 时可直接使用对应会话。
-2. **提交前告知用户即将排队，轮到时 Skydive 会使用当前桌面。** 从 `skydive_status.sendMode` 读取本机设置。服务 0.3.0 的 `Ask` 等用户允许本条投送，`Countdown` 倒计时提醒，`Idle` 静默等候连续空闲。旧版服务按倒计时处理。投送可能切换焦点。不要代点“允许”、修改投送方式或跳过等待。服务按需唤起 Skydive 并处理可跳过的介绍页。登录、权限或未知向导交由用户处理。
+2. **提交前告知用户即将排队，轮到时 Skydive 会使用当前桌面。** 从 `skydive_status.sendMode` 读取本机设置。服务 0.3.0 的 `Ask` 等用户允许本条投送，`Countdown` 倒计时提醒，`Idle` 静默等候连续空闲。旧版服务按倒计时处理。投送可能切换焦点。0.5.0 可从 `showPet` 查看桌宠开关。气泡仅作展示，不能代替正式任务结果。不要代点“允许”、修改投送方式或跳过等待。服务按需唤起 Skydive 并处理可跳过的介绍页。登录、权限或未知向导交由用户处理。
 3. 调用 `skydive_submit`，提供 `task`、稳定唯一的 `requestId` 和简短的 `project`。保存返回的 `taskId`。每次不同任务用新 requestId。网络不明确时先查 `skydive_list`，同一请求只可用原标识和原参数重查，禁止创建第二份操作。
 4. 通过 `skydive_task_status` 或 `skydive_wait` 跟踪原任务。wait 推荐 20–30 秒；传上次 `revision` 时有变化就返回。等待超时不会取消任务。排队期间可继续做不干扰被测程序的工作。执行期间不要另行操作桌面。服务不会自动唤醒已结束的对话，仍需主动查询。
 5. 用 `skydive_result` 读取结果。区分状态、`stage`、`result.verdict`、`result.verified`、`result.report`、`result.data` 和 `result.cleanup`。`completed` 表示处理结束；失败、受阻、未核对、目标变化、前提已经满足都不能算通过。仅在用户取消或任务已不再需要时调用 `skydive_cancel`，确认最终状态，不能承诺撤销此前的操作。

@@ -203,6 +203,7 @@ sealed class SkydiveBridge
         internal AutomationElement ActionButton;
         internal IntPtr ActionHost, NoticeHost;
         internal string DraftText;
+        internal string Spoken;
         List<string> indicators;
         internal void ObserveIndicator(string id)
         {
@@ -238,7 +239,17 @@ sealed class SkydiveBridge
             throw new InvalidOperationException("Skydive 控件已不可操作。");
         ((InvokePattern)item.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
     }
-    Frame Read()
+    internal static string VisibleSpeech(string id,string text)
+    {
+        if(String.IsNullOrWhiteSpace(text)||text.Length>240)return null;
+        string s=text.Trim();
+        if(s.StartsWith("【播报】",StringComparison.Ordinal))s=s.Substring(4).Trim();
+        else if(id!="WorkingTitle" && id!="AssistantMessage" && id!="ProgressMessage")return null;
+        if(s.Length==0||s.Length>100||s=="Working"||s=="正在工作"||s.Contains("【播报】")||
+            Recovery.Classify(s)!=null||s.Any(Char.IsControl))return null;
+        return s;
+    }
+    Frame Read(bool captureSpeech=false)
     {
         var state = new Frame();
         if (!Alive()) return state;
@@ -251,6 +262,10 @@ sealed class SkydiveBridge
                 var info = e.Current;
                 if (info.IsOffscreen || info.ProcessId != pid) continue;
                 string id = info.AutomationId;
+                if (captureSpeech && info.ControlType==ControlType.Text && !info.IsPassword && id!="SavedDraft" && id!="TaskText"){
+                    string speech=VisibleSpeech(id,info.Name);
+                    if(speech!=null)state.Spoken=speech;
+                }
                 if ((id == "Title" || id == "WorkingTitle") && info.ControlType == ControlType.Text)
                 {
                     string notice = Recovery.Classify(info.Name);
@@ -738,6 +753,7 @@ sealed class SkydiveBridge
             response = input.ReadLineAsync();
             var pointer = new System.Drawing.Point(request.cursorX, request.cursorY);
             uint stamp = request.inputStamp;
+            string priorSpeech=null;
             bool changed = System.Windows.Forms.Cursor.Position!=pointer || CountdownWindow.LastInput()!=stamp;
             string prompt = SkydiveTest.Prompt(request,code);
             var wait=Stopwatch.StartNew();
@@ -758,7 +774,9 @@ sealed class SkydiveBridge
                 bool retrySafe = false;
                 try
                 {
-                    if(!Dispatch(Read(),prompt,response,stamp,out retrySafe)){Send("end untouched");return;}
+                    var target=Read(request.showPet);
+                    priorSpeech=target.Spoken;
+                    if(!Dispatch(target,prompt,response,stamp,out retrySafe)){Send("end untouched");return;}
                     break;
                 }
                 catch (FocusChangedException)
@@ -769,7 +787,7 @@ sealed class SkydiveBridge
                 }
             }
             Submitted = new Submission(pid, birth, code, prompt);
-            Observe(request, response);
+            Observe(request, response,priorSpeech);
         }
         catch (Exception ex)
         {
@@ -778,7 +796,7 @@ sealed class SkydiveBridge
         }
     }
 
-    void Observe(Request request, Task<string> response)
+    void Observe(Request request, Task<string> response,string previousSpeech)
     {
         var timer = Stopwatch.StartNew();
         bool observed = false, acknowledged = false, working = false, returnedIdle = false;
@@ -799,7 +817,7 @@ sealed class SkydiveBridge
             Frame current = null;
             if (Alive())
             {
-                try { current = Read(); }
+                try { current = Read(request.showPet); }
                 catch (ElementNotAvailableException) { }
                 catch (COMException ex) { if (!Transient(ex)) throw; }
             }
@@ -818,6 +836,12 @@ sealed class SkydiveBridge
             // A settled idle period or any fresh desktop input ends ownership of that turn.
             if (idleSince >= 0 && (now - idleSince >= 1100 || CountdownWindow.LastInput() != idleStamp))
                 returnedIdle = true;
+            if(request.showPet && !returnedIdle && !response.IsCompleted && current.Working &&
+               !current.Setup && !current.Ambiguous && !current.NeedsConsent && current.Notice==null &&
+               current.Spoken!=null && current.Spoken!=previousSpeech && !request.task.Contains(current.Spoken)){
+                previousSpeech=current.Spoken;
+                Send("speech "+current.Spoken);
+            }
             string action = recovery.Decide(current.Notice, current.ActionName, now);
             if (current.Notice != null && !response.IsCompleted)
             {

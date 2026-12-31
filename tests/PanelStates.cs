@@ -111,6 +111,30 @@ partial class States {
         Check(!w.IsVisible && p.ExitCode==(allow?10:20),b.Name+" decision");
         p.Decide(!allow);Check(p.ExitCode==(allow?10:20),"immutable decision");
     }
+    var companion=new Prompt(false,false,true);
+    w=companion.View;w.Left=-16000;w.Top=-16000;w.Show();
+    int signals=0;companion.Granted=delegate{signals++;};
+    companion.Advance(4,true,false);companion.Decide(true);companion.Decide(true);
+    Check(signals==1&&companion.Speaking&&!companion.Allow.IsVisible,"one grant and persistent pet");
+    companion.Speak("voice","我先打开计算器。");
+    companion.Speak("state","等待回传");
+    companion.Advance(5.5,true,false);Save("speaking");
+    Check(((TextBlock)w.FindName("Speaker")).Text=="Skydive"&&((TextBlock)w.FindName("Speech")).Text.StartsWith("我先"),"voice precedence");
+    companion.Advance(9,true,false);
+    Check(((TextBlock)w.FindName("Speech")).Text=="等待回传","return to labelled status");
+    companion.Advance(130,true,false);Check(w.IsVisible,"no request timeout during work");
+    companion.Speak("done","已完成");companion.Advance(134,true,false);
+    Check(!w.IsVisible&&signals==1,"exit after task");
+    foreach(bool yes in new[]{true,false}){
+        var simple=new Prompt(false,true);
+        w=simple.View;w.Left=-16000;w.Top=-16000;w.Show();
+        simple.Advance(.6,true,false);w.UpdateLayout();
+        MouseMove(null,"Activate,AbsoluteMove");Save("plain");
+        var button=yes?simple.Allow:simple.Deny;
+        MouseMove(button,"AbsoluteMove");Check(button.IsMouseOver,"plain hover");
+        KeyEvent(button,true);Check(button.IsPressed,"plain down");KeyEvent(button,false);
+        Check(!w.IsVisible&&simple.ExitCode==(yes?10:20),"plain selection");
+    }
     var preview=OpenPrompt(true);
     preview.Advance(4,true,false);preview.Decide(true);preview.Advance(6,true,false);
     Check(!w.IsVisible && preview.ExitCode==0,"preview cannot grant");

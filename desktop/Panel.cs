@@ -509,11 +509,11 @@ sealed partial class Dashboard
         UpdateAuthority();
     }
     Process preview;
-    void Preview()
+    void Preview(bool pet)
     {
         if(preview!=null && !preview.HasExited)return;
         try{
-            preview=Process.Start(new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SkydivePrompt.exe"),"--preview"){
+            preview=Process.Start(new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SkydivePrompt.exe"),pet?"--demo":"--plain-preview"){
                 UseShellExecute=false});
         }catch(Exception ex){Alert(ex.Message);}
     }
@@ -583,7 +583,9 @@ sealed partial class Dashboard
             var countdownRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
             add("idleSeconds","连续空闲时间（秒）");
             var idleRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
-            var previewButton=Command("Preview","预览小助手",false,Preview);
+            var pet=new CheckBox{Name="ShowPet",Content="显示 GPT 桌宠并转述操作消息",IsChecked=Flag(cfg,"showPet"),VerticalAlignment=VerticalAlignment.Center};
+            Field("桌宠",pet);
+            var previewButton=Command("Preview","预览投送提示",false,delegate{Preview(pet.IsChecked==true);});
             previewButton.HorizontalAlignment=HorizontalAlignment.Left;
             Field("只预览，不发送任务",previewButton);
             var previewRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
@@ -591,8 +593,9 @@ sealed partial class Dashboard
                 string v=ModeValue(modes);
                 countdownRow.Visibility=v=="Countdown"?Visibility.Visible:Visibility.Collapsed;
                 idleRow.Visibility=v=="Idle"?Visibility.Visible:Visibility.Collapsed;
-                previewRow.Visibility=v=="Ask"?Visibility.Visible:Visibility.Collapsed;
+                previewRow.Visibility=v=="Ask"||pet.IsChecked==true?Visibility.Visible:Visibility.Collapsed;
             };
+            pet.Checked+=delegate{sync();};pet.Unchecked+=delegate{sync();};
             foreach(RadioButton b in modes.Children)b.Checked+=delegate{sync();};
             sync();
             add("timeout","任务超时（秒）");add("reconnect","重连等待（秒）");
@@ -610,7 +613,7 @@ sealed partial class Dashboard
                     if(!Int32.TryParse(item.Value.Text,out n)||n<0){Alert("请填写非负整数。");item.Value.Focus();return;}
                     values[item.Key]=n;
                 }
-                values["sendMode"]=ModeValue(modes);values["replyMode"]=ModeValue(mode);values["paused"]=Flag(snapshot,"paused");
+                values["showPet"]=pet.IsChecked==true;values["sendMode"]=ModeValue(modes);values["replyMode"]=ModeValue(mode);values["paused"]=Flag(snapshot,"paused");
                 save.IsEnabled=false;
                 try{
                     await PanelApp.Request("settings",new{settings=values,autoStart=startup.IsChecked==true});

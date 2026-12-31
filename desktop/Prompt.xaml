@@ -34,12 +34,21 @@
       <ScaleTransform x:Name="Pop" CenterX="136" CenterY="170"/>
       <TranslateTransform x:Name="Float"/>
     </TransformGroup></Canvas.RenderTransform>
-    <Path Stroke="#30272B" StrokeThickness="4.2" StrokeLineJoin="Round"
+    <Border x:Name="PlainCard" Visibility="Collapsed" Canvas.Left="10" Canvas.Top="8" Width="390" Height="163" CornerRadius="16" BorderThickness="1" BorderBrush="#50716B81">
+     <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint=".9,1"><GradientStop Color="#FFFAF5"/><GradientStop Offset="1" Color="#ECEEF8"/></LinearGradientBrush></Border.Background>
+     <StackPanel Margin="24,15"><TextBlock Text="Skydive Service" Foreground="#B34A25" FontWeight="SemiBold" FontSize="18"/>
+      <TextBlock Text="允许 Skydive 使用当前桌面吗？" Margin="0,7,0,0" FontSize="21" FontWeight="SemiBold"/></StackPanel>
+    </Border>
+    <Path x:Name="Cloud" Stroke="#30272B" StrokeThickness="4.2" StrokeLineJoin="Round"
           Data="M103 162 C46 153 14 127 15 91 C15 45 77 12 184 10 C292 6 371 32 391 75 C414 127 346 176 221 177 C186 178 154 175 134 171 Q114 184 103 162 Z">
       <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFFEFD"/><GradientStop Offset="1" Color="#FFF9F3"/></LinearGradientBrush></Path.Fill>
       <Path.Effect><DropShadowEffect Direction="270" BlurRadius="10" ShadowDepth="4" Opacity=".15" Color="#301D3B"/></Path.Effect>
     </Path>
-    <TextBlock Width="390" Canvas.Left="10" Canvas.Top="30" TextAlignment="Center" FontSize="24" FontWeight="Bold"
+    <StackPanel x:Name="Dialogue" Visibility="Collapsed" Canvas.Left="67" Canvas.Top="29" Width="276">
+      <TextBlock x:Name="Speaker" TextAlignment="Center" Foreground="#785583" FontWeight="SemiBold" FontSize="16"/>
+      <TextBlock x:Name="Speech" Margin="0,7,0,0" FontSize="19" LineHeight="25" MaxHeight="79" LineStackingStrategy="BlockLineHeight" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" TextAlignment="Center" Foreground="#30272B"/>
+    </StackPanel>
+    <TextBlock x:Name="Question" Width="390" Canvas.Left="10" Canvas.Top="30" TextAlignment="Center" FontSize="24" FontWeight="Bold"
         Foreground="#30272B" AutomationProperties.Name="可以借我用一下电脑吗？" Text="可以借我用&#10;一下电脑吗？"/>
     <Button x:Name="Deny" Content="不允许" Style="{StaticResource Choice}" Canvas.Left="77" Canvas.Top="105" Foreground="#514652">
      <Button.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFFDFC"/><GradientStop Offset="1" Color="#F0E8F0"/></LinearGradientBrush></Button.Background>

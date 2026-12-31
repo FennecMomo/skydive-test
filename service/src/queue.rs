@@ -23,8 +23,10 @@ pub fn id() -> String {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
-    #[serde(default = "legacy_mode")]
+    #[serde(default = "default_mode")]
     pub send_mode: String,
+    #[serde(default = "pet_default")]
+    pub show_pet: bool,
     #[serde(default = "idle_default")]
     pub idle_seconds: u32,
     pub countdown: u32,
@@ -37,8 +39,11 @@ pub struct Settings {
     pub reply_mode: String,
     pub paused: bool,
 }
-fn legacy_mode() -> String {
-    "Countdown".into()
+fn pet_default() -> bool {
+    true
+}
+fn default_mode() -> String {
+    "Ask".into()
 }
 fn idle_default() -> u32 {
     6
@@ -46,7 +51,8 @@ fn idle_default() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            send_mode: "Ask".into(),
+            send_mode: default_mode(),
+            show_pet: pet_default(),
             idle_seconds: idle_default(),
             countdown: 6,
             timeout: 600,
@@ -303,7 +309,7 @@ impl Job {
         json!({"cmd":"run","id":self.id,"request":{
             "task":i.task,"evidence":evidence,"timeout":i.timeout_seconds.unwrap_or(cfg.timeout),
             "retries":cfg.retries,"continues":cfg.continues,"reconnect":cfg.reconnect,
-            "sendMode":cfg.send_mode,"idleSeconds":cfg.idle_seconds,"countdown":cfg.countdown,
+            "showPet":cfg.show_pet,"sendMode":cfg.send_mode,"idleSeconds":cfg.idle_seconds,"countdown":cfg.countdown,
             "replyMode":mode,"json":i.format=="Json"
         }})
     }
@@ -317,7 +323,6 @@ pub struct Queue {
 impl Queue {
     pub fn load(path: &Path) -> Res<Self> {
         // Earlier releases only wrote a settings row after an explicit change.
-        let existing = path.metadata().is_ok_and(|meta| meta.len() > 0);
         let db = Store::open(path)?;
         let mut jobs: Vec<Job> = vec![];
         let mut settings = None;
@@ -332,10 +337,7 @@ impl Queue {
         let cfg: Settings = match settings {
             Some(cfg) => cfg,
             None => {
-                let mut cfg = Settings::default();
-                if existing {
-                    cfg.send_mode = legacy_mode();
-                }
+                let cfg = Settings::default();
                 db.write("settings", Some(&serde_json::to_vec(&cfg).map_err(err)?))?;
                 cfg
             }

@@ -95,7 +95,7 @@ impl Runtime {
  "session":self.session,"authorizationRequired":self.needs_auth,"expires":self.expires,"skydive":self.probe,
  "remainingSeconds":self.expiry_ms.saturating_sub(now())/1000,"authorizationMessage":self.auth_message,
  "authorizationMessageAt":self.auth_message_at,
- "sendMode":self.q.cfg.send_mode,
+ "sendMode":self.q.cfg.send_mode,"showPet":self.q.cfg.show_pet,
  "waiting":self.q.jobs.iter().filter(|j|j.pending()).count(),"running":self.q.active().is_some(),"enginePid":self.engine.as_ref().map(|e|e.pid())})
     }
     fn panel(&self) -> Value {

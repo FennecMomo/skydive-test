@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Text;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -30,7 +32,13 @@ sealed class Prompt
     readonly Ellipse dot1,dot2;
     readonly ScaleTransform pop;
     readonly TranslateTransform drift;
-    internal readonly DragonCels Art = new DragonCels();
+    internal readonly DragonCels Art;
+    readonly bool plain,keep;
+    bool speaking;
+    double startedTalking,voiceUntil,exitAt;
+    string fallback="正在准备…";
+    internal Action Granted;
+    internal bool Speaking {get{return speaking;}}
     readonly Stopwatch clock=new Stopwatch();
     readonly DispatcherTimer timer=new DispatcherTimer(DispatcherPriority.Render);
     readonly bool preview;
@@ -39,13 +47,19 @@ sealed class Prompt
     double elapsed,chosenAt;
     internal int ExitCode {get;private set;}
     T Get<T>(string name) where T:class {return (T)View.FindName(name);}
-    internal Prompt(bool demo)
+    internal Prompt(bool demo,bool normal=false,bool companion=false)
     {
-        preview=demo;
+        preview=demo;plain=normal;keep=companion;
         ExitCode=preview?0:20;
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Prompt.xaml"))
             View=(Window)XamlReader.Load(stream);
-        Get<Canvas>("Stage").Children.Insert(0,Art);
+        var stage=Get<Canvas>("Stage");
+        if(!plain){Art=new DragonCels();stage.Children.Insert(0,Art);}
+        else{
+            View.Width=410;View.Height=180;stage.Width=410;stage.Height=180;
+            Get<Border>("PlainCard").Visibility=Visibility.Visible;
+            Get<UIElement>("Cloud").Visibility=Get<UIElement>("Question").Visibility=Visibility.Collapsed;
+        }
         Allow=Get<Button>("Allow");Deny=Get<Button>("Deny");
         bubble=Get<Canvas>("Bubble");dot1=Get<Ellipse>("Dot1");dot2=Get<Ellipse>("Dot2");
         pop=Get<ScaleTransform>("Pop");drift=Get<TranslateTransform>("Float");
@@ -63,17 +77,64 @@ sealed class Prompt
     }
     internal void Decide(bool yes)
     {
-        if(closed || choice.HasValue || (yes && !armed))return;
+        if(closed || speaking || choice.HasValue || (yes && !armed))return;
         chosenAt=clock.IsRunning?clock.Elapsed.TotalSeconds:elapsed;
         choice=yes && chosenAt<(preview?18:120);
         Enable(false);
-        if(reduced){Finish();return;}
+        if(keep&&choice==true){
+            BeginTalk();
+            if(Granted!=null)Granted();
+            return;
+        }
+        if(reduced||plain){Finish();return;}
         timer.Interval=TimeSpan.FromMilliseconds(25);
         Advance(chosenAt,true,false);
     }
+    internal void BeginTalk(){
+        Enable(false);speaking=true;choice=null;startedTalking=elapsed;
+        Allow.Visibility=Deny.Visibility=Get<UIElement>("Question").Visibility=Visibility.Collapsed;
+        Get<UIElement>("Dialogue").Visibility=Visibility.Visible;
+        pop.ScaleX=pop.ScaleY=bubble.Opacity=dot1.Opacity=dot2.Opacity=1;
+        var h=new WindowInteropHelper(View).Handle;
+        if(h!=IntPtr.Zero){
+            var flags=GetWindowLongPtrW(h,-20);
+            SetWindowLongPtrW(h,-20,new IntPtr(flags.ToInt64()|0x20));
+        }
+        Speak("state",fallback);
+    }
+    internal void Speak(string kind,string text){
+        if(!speaking||closed||exitAt>0)return;
+        bool voice=kind=="voice";
+        if(kind=="cancel"){View.Close();return;}
+        if(kind=="done"||kind=="stop"){
+            voiceUntil=0;
+            choice=kind=="done";exitAt=elapsed+1.25;
+        }
+        if(voice)voiceUntil=elapsed+4;
+        else if(kind=="state"){
+            fallback=text;
+            if(elapsed<voiceUntil)return;
+        }
+        Get<TextBlock>("Speaker").Text=voice?(preview?"示例播报":"Skydive"):"服务状态";
+        Get<TextBlock>("Speech").Text=text;
+    }
+    async void ReadMessages(){
+        try{
+            using(var input=new StreamReader(Console.OpenStandardInput(),Encoding.UTF8)){
+                while(!closed){
+                    string line=await input.ReadLineAsync();
+                    if(line==null||line=="cancel"){if(!closed)View.Close();return;}
+                    int split=line.IndexOf(' ');
+                    if(split<1)continue;
+                    Speak(line.Substring(0,split),line.Substring(split+1));
+                    if(exitAt>0)return;
+                }
+            }
+        }catch(IOException){if(!closed)View.Close();}
+    }
     void Finish()
     {
-        if(!preview && choice==true)ExitCode=10;
+        if(!preview && !keep && choice==true)ExitCode=10;
         View.Close();
     }
     void Frame(double t,double since)
@@ -96,13 +157,14 @@ sealed class Prompt
         if(!GetMonitorInfo(mon,ref info))return;
         if(GetDpiForMonitor(mon,0,out dpi,out unused)!=0)dpi=96;
         var rect=info.work;
-        double scale=Math.Min(dpi/96.0,Math.Min((rect.right-rect.left-12)/384.0,(rect.bottom-rect.top-8)/432.0));
-        int w=(int)Math.Round(384*scale),h=(int)Math.Round(432*scale);
+        double scale=Math.Min(dpi/96.0,Math.Min((rect.right-rect.left-12)/View.Width,(rect.bottom-rect.top-8)/View.Height));
+        int w=(int)Math.Round(View.Width*scale),h=(int)Math.Round(View.Height*scale);
         var hwnd=new WindowInteropHelper(View).EnsureHandle();
         var flags=GetWindowLongPtrW(hwnd,-20);
         SetWindowLongPtrW(hwnd,-20,new IntPtr(flags.ToInt64()|0x08000000|0x80));
         HwndSource.FromHwnd(hwnd).AddHook(HitTest);
-        SetWindowPos(hwnd,new IntPtr(-1),rect.right-w-(int)(6*scale),rect.bottom-h,w,h,0x10);
+        SetWindowPos(hwnd,new IntPtr(-1),plain?(rect.right+rect.left-w)/2:rect.right-w-(int)(6*scale),
+            plain?(rect.top+rect.bottom-h)/2:rect.bottom-h,w,h,0x10);
     }
     IntPtr HitTest(IntPtr hwnd,int msg,IntPtr w,IntPtr l,ref bool handled)
     {
@@ -120,6 +182,20 @@ sealed class Prompt
         if(closed)return;
         if(disconnected){View.Close();return;}
         elapsed=time;reduced=!animate;
+        if(speaking){
+            double age=time-startedTalking;
+            if(preview&&exitAt==0){
+                if(age>=6)Speak("done","预览结束。");
+                else if(age>=3)Speak("voice","算好了，显示的是 42。");
+                else if(age>=.5)Speak("voice","我正在打开计算器。");
+            }
+            if(voiceUntil>0&&time>=voiceUntil){voiceUntil=0;Speak("state",fallback);}
+            if(exitAt>0 && time>=exitAt){
+                if(reduced||time-exitAt>=(choice==true?DragonCels.HappyEnd:DragonCels.QuietEnd)){Finish();return;}
+                Frame(time+4,time-exitAt);
+            }else Art.Draw(reduced?4:4+age,null);
+            return;
+        }
         if(!choice.HasValue && time>=(preview?18:120)){Decide(false);return;}
         if(choice.HasValue){
             double since=time-chosenAt;
@@ -127,38 +203,48 @@ sealed class Prompt
             Frame(time,since);
             return;
         }
-        if(animate || !armed)Frame(animate?time:4,0);
-        bool ready=time>=(animate?DragonCels.Ready:.5);
+        if(!plain && (animate || !armed))Frame(animate?time:4,0);
+        if(plain)bubble.Opacity=1;
+        bool ready=time>=(animate&&!plain?DragonCels.Ready:.5);
         if(ready!=armed)Enable(ready);
     }
-    internal void Start(Process parent)
+    internal void Start(Process parent,bool observe=false)
     {
         Place();
         bool animate=SystemParameters.ClientAreaAnimation;
+        if(observe)BeginTalk();
         Advance(0,animate,false);
         View.Show();
         clock.Start();
         timer.Interval=TimeSpan.FromMilliseconds(25);
         timer.Tick+=delegate{
             Advance(clock.Elapsed.TotalSeconds,animate,parent!=null&&parent.HasExited);
-            if(armed)timer.Interval=TimeSpan.FromMilliseconds(animate?55:350);
+            if(armed||speaking)timer.Interval=TimeSpan.FromMilliseconds(!animate?250:exitAt>0?25:speaking?90:55);
         };
         timer.Start();
+        if(keep&&!preview)View.Dispatcher.BeginInvoke(new Action(ReadMessages));
     }
     [STAThread] static int Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
-        bool preview=args.Length==0 || (args.Length==1 && args[0]=="--preview");
+        string mode=args.Length==0?"--demo":args[0];
+        bool preview=args.Length<=1&&(mode=="--preview"||mode=="--demo"||mode=="--plain-preview");
+        bool observe=mode=="--observe";
+        bool persistent=observe||mode=="--companion"||mode=="--demo"||mode=="--preview";
         int id;
         Process parent=null;
         try{
             if(!preview){
-                if(args.Length!=2||args[0]!="--request"||!Int32.TryParse(args[1],out id))return 2;
+                if(args.Length!=2||(!persistent&&mode!="--plain"&&mode!="--request")||!Int32.TryParse(args[1],out id))return 2;
                 parent=Process.GetProcessById(id);
             }
             var app=new Application();
-            var prompt=new Prompt(preview);
-            prompt.Start(parent);
+            var prompt=new Prompt(preview,mode=="--plain"||mode=="--plain-preview",persistent);
+            if(!preview&&mode=="--companion")prompt.Granted=delegate{
+                try{var stream=Console.OpenStandardOutput();var bytes=Encoding.ASCII.GetBytes("allowed\n");stream.Write(bytes,0,bytes.Length);stream.Flush();}
+                catch(IOException){prompt.View.Close();}
+            };
+            prompt.Start(parent,observe);
             app.Run();
             return prompt.ExitCode;
         } catch(Exception){return 2;}

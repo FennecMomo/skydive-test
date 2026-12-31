@@ -533,6 +533,12 @@ static class Tests
             Store();
             Prompts();
             SendingModes();
+            Check(SkydiveBridge.VisibleSpeech("Text","【播报】我在核对读数。")=="我在核对读数。","visible narration");
+            Check(SkydiveBridge.VisibleSpeech("Text","任意文本")==null&&SkydiveBridge.VisibleSpeech("WorkingTitle","Working")==null,"skip unrelated labels");
+            var petReq=new Request{task="测试",showPet=true,replyMode="Title"};
+            Check(SkydiveTest.Prompt(petReq,Tag).Contains("【播报】"),"pet narration");
+            petReq.showPet=false;
+            Check(!SkydiveTest.Prompt(petReq,Tag).Contains("【播报】"),"no narration without pet");
             Async();
             Log();
             if (args.Length > 0 && args[0]=="True")
