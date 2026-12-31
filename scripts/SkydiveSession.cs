@@ -234,13 +234,12 @@ sealed partial class SkydiveSession : TestWindow
         Text = "Skydive 测试会话";
         ShowIcon = false;
         MinimizeBox = true;
-        var header = Add(new Label(), "SKYDIVE     /     本机桌面测试", 24, 19, 467, 25, 14, true);
-        header.ForeColor = Blue;
-        title = Add(new Label(), "", 22, 50, 481, 39, 25, true);
+        Header("Skydive");
+        title = Add(new Label(), "", 22, 66, 481, 36, 22, true);
         info = Add(new Label(), "", 24, 104, 477, 83, 16, false);
         limit = Add(new Label(), "", 24, 195, 477, 30, 14, false);
         limit.ForeColor = Color.FromArgb(74, 94, 120);
-        permit = ActionButton("授权测试助手", 24, 237, 225, Blue, Color.White, Approve);
+        permit = ActionButton("授权测试助手", 24, 237, 225, Accent, Color.White, Approve);
         end = ActionButton("关闭窗口", 267, 237, 233, Color.FromArgb(228, 235, 244), Ink, delegate { End("user"); });
         // A stray Enter from a full-screen app must not invoke elevation.
         ActiveControl = end;

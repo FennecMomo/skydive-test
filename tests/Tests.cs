@@ -296,6 +296,18 @@ static class Tests
     {
         var r = new Result();
         var req = new Request { runId=r.runId, timeout=4, reconnect=1 };
+        bool launched=false;
+        Check(SkydiveTest.EnsureWindow(req,r,null,()=>true,delegate{throw new Exception("unexpected launch");}) &&
+            r.launchMethod=="existing","reuse visible");
+        Check(SkydiveTest.EnsureWindow(req,r,null,()=>launched,delegate {throw new IOException();},delegate {launched=true;}) &&
+            r.launchMethod=="package","fallback activation");
+        Check(SkydiveBridge.MayAdvance("Skip","Try it",false),"skip tutorial");
+        Check(SkydiveBridge.MayAdvance("下一步","欢迎使用 Skydive",false),"localized intro");
+        Check(!SkydiveBridge.MayAdvance("Continue","Sign in to Skydive",false),"login");
+        Check(!SkydiveBridge.MayAdvance("Allow","Skydive",false),"permission");
+        Check(!SkydiveBridge.MayAdvance("Next","Unknown",false),"unknown page");
+        Check(!SkydiveBridge.MayAdvance("Skip","Skydive",true),"permission controls");
+        Check(!SkydiveBridge.MayAdvance("Agree","Skydive",false),"agreement");
         using (var form = new ReportWindow(SkydiveTest.Code(req)))
         {
             form.Show();
@@ -313,6 +325,91 @@ static class Tests
             Check(r.status=="timeout" && !r.reportReceived && r.replyClock.ElapsedMilliseconds<1600,"bounded waiting");
         }
     }
+    static string previews;
+    static void Save(Form f,string key)
+    {
+        if(previews==null)return;
+        using(var b=new System.Drawing.Bitmap(f.Width,f.Height))
+        {
+            f.DrawToBitmap(b,new System.Drawing.Rectangle(0,0,b.Width,b.Height));
+            b.Save(Path.Combine(previews,key+".png"),System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
+    static void Exercise(Form f,string key)
+    {
+        var flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+        Save(f,key);
+        int i=0;
+        foreach(var b in f.Controls.OfType<Button>())
+        {
+            var type=b.GetType();
+            Action<string,EventArgs> fire=(name,e)=>type.GetMethod(name,flags).Invoke(b,new object[]{e});
+            fire("OnMouseEnter",EventArgs.Empty);
+            Save(f,key+"Hover"+i);
+            fire("OnMouseDown",new MouseEventArgs(MouseButtons.Left,1,5,5,0));
+            Save(f,key+"Down"+i);
+            fire("OnMouseLeave",EventArgs.Empty);
+            fire("OnMouseUp",new MouseEventArgs(MouseButtons.Left,1,-10,-10,0));
+            Save(f,key+"Restored"+i);
+            Check(!f.IsDisposed && f.Visible,"canceled press");
+            i++;
+        }
+    }
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+    static void TestShortcut()
+    {
+        string id=Guid.NewGuid().ToString("N"),opened=null;
+        ServiceReport.ShowPage=delegate(string key){opened=key;};
+        try
+        {
+            using(var sink=new ServiceReport(id))
+            {
+                if (!sink.EnableShortcut()){Console.WriteLine("Hotkey occupied: fallback to Start menu");return;}
+                var field=typeof(ServiceReport).GetField("shortcut",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+                var native=(NativeWindow)field.GetValue(sink);
+                // Send a notification to our test's message-only handle; never inject keyboard input.
+                SendMessage(native.Handle,0x312,(IntPtr)1,IntPtr.Zero);
+                Check(opened==null,"shortcut ignored before submission");
+                sink.Armed=true;
+                SendMessage(native.Handle,0x312,(IntPtr)1,IntPtr.Zero);
+                Check(opened==id,"open page for this run only");
+            }
+            using(var next=new ServiceReport(Guid.NewGuid().ToString("N")))
+                Check(next.EnableShortcut(),"shortcut released after task");
+        }
+        finally {ServiceReport.ShowPage=null;}
+    }
+    static void ServiceChannel()
+    {
+        var r=new Result {replyMode="Service"};
+        var req=new Request{runId=r.runId,task="测试",replyMode="Service",timeout=3,evidence=new Evidence()};
+        string p=SkydiveTest.Prompt(req,SkydiveTest.Code(req));
+        Check(p.Contains("任务回传")&&!p.Contains("Alt+Tab")&&!p.Contains("F9"),"in-app fallback");
+        req.shortcut=true;
+        Check(SkydiveTest.Prompt(req,SkydiveTest.Code(req)).Contains("Ctrl+Alt+Shift+F9"),"shortcut available");
+        int windows=Application.OpenForms.Count;
+        using(var sink=new ServiceReport(r.runId))
+        using(var timer=new System.Windows.Forms.Timer{Interval=480})
+        using(var input=new StreamReader(new MemoryStream(Encoding.UTF8.GetBytes("plan\nattempt enter\nsent\nend preserved\n"))))
+        using(var output=new StreamWriter(new MemoryStream()))
+        {
+            Check(!sink.Accept(r.runId,"passed","early"),"no pre-dispatch report");
+            timer.Tick+=delegate{
+                timer.Stop();
+                Check(Application.OpenForms.Count==windows,"no report window created");
+                Check(!sink.Accept(Guid.NewGuid().ToString("N"),"passed","wrong"),"wrong job");
+                Check(!sink.Accept(r.runId,"passed"," "),"empty body");
+                Check(sink.Accept(r.runId,"failed","读数 2\n预期 3"),"service report");
+                Check(!sink.Accept(r.runId,"passed","duplicate"),"duplicate");
+            };
+            timer.Start();
+            SkydiveTest.Exchange(req,r,sink,input,output);
+            Check(r.reportSource=="service" && r.report=="读数 2\n预期 3" && r.status=="failed" && r.lateReport,"in-app reconnect");
+        }
+        Check(ServiceReport.Current==null,"released");
+        using(var next=new ServiceReport(Guid.NewGuid().ToString("N")){Armed=true})
+            Check(!next.Accept(r.runId,"passed","late"),"previous job cannot report");
+    }
     static void Reminder()
     {
         // Simulate a changed Windows input timestamp without generating any input.
@@ -322,12 +419,21 @@ static class Tests
             var last = typeof(CountdownWindow).GetField("last",flags);
             var quiet = (Stopwatch)typeof(CountdownWindow).GetField("quiet",flags).GetValue(notice);
             notice.Begin();
+            Exercise(notice,"reminder");
             Thread.Sleep(270);
             last.SetValue(notice,unchecked(CountdownWindow.LastInput()-1));
             notice.Tick();
             Check(quiet.ElapsedMilliseconds<200 && !notice.Ready && notice.Visible, "idle counter resets on input");
             notice.Controls.OfType<Button>().Single().PerformClick();
             Check(!notice.Visible && !notice.Ready,"cancel countdown");
+        }
+        using(var f=new ReportWindow("3D27A"))
+        {
+            f.Show();Save(f,"reportDisabled");f.Armed=true;
+            f.Notes.Text="第一步，初始读数为 0。\r\n第二步，点击加一后读数为 1，符合预期。";
+            Exercise(f,"report");
+            f.WaitForReconnect();Save(f,"reportReconnect");
+            f.Close();
         }
     }
     static void SessionLifetime()
@@ -394,6 +500,7 @@ static class Tests
         if (args.Length == 4 && args[0]=="--skydive-worker") return SkydiveTest.Main(args);
         try
         {
+            if(args.Length>1)previews=args[1];
             Store();
             Prompts();
             Async();
@@ -407,6 +514,8 @@ static class Tests
                 DelayedReply("sent\nend stopped\n",true);
                 DelayedReply("",false);
                 LaunchRecovery();
+                TestShortcut();
+                ServiceChannel();
                 Reminder();
                 SessionLifetime();
                 UI();

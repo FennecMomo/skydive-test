@@ -26,6 +26,18 @@ static class Fixture
             if(cmd=="probe"){Emit(new {probe="fixture"});continue;}
             if(cmd=="authorize"){Emit(new {session="authorized"});continue;}
             string id=(string)v["id"];
+            if(cmd=="reply"){
+                lock(Gate){
+                    bool accepted=current==id;
+                    Emit(new {@event="receipt",id=id,receipt=v["receipt"],accepted=accepted});
+                    if(accepted){
+                        current=null;
+                        Emit(new {@event="result",id=id,result=new {status=v["verdict"],verdict=v["verdict"],
+                            report=v["text"],reportSource="service",sendAttempted=true,cleanup="hidden"}});
+                    }
+                }
+                continue;
+            }
             if(cmd=="cancel"){
                 lock(Gate){if(current==id){current=null; Emit(new { @event="result",id=id,result=new{status="cancelled",cleanup="hidden"}});}}
                 continue;
@@ -44,7 +56,11 @@ static class Fixture
                 Thread.Sleep(150);
                 lock(Gate){
                     if(current!=id)return;
-                    Emit(new {@event="phase",stage="operating",id=id,progress=new {accepted=true}});
+                    Emit(new {@event="phase",stage="operating",id=id,progress=new {accepted=true,sendAttempted=true,replyMode=req["replyMode"]}});
+                    if((string)req["replyMode"]=="Service"){
+                        if(task.StartsWith("open:"))Emit(new {@event="request_page",id=id});
+                        return;
+                    }
                 }
                 if(task.StartsWith("hold"))return;
                 Thread.Sleep(370);

@@ -44,7 +44,7 @@ param(
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600,
     [ValidateRange(0,5)][int]$MaxRetries = 2,
     [ValidateRange(0,5)][int]$MaxContinues = 2,
-    [ValidateRange(3, 30)][int]$CountdownSeconds = 6,
+    [ValidateRange(1, 120)][int]$CountdownSeconds = 6,
     [switch]$Quit,
     [string]$ReportPath
 )

@@ -84,6 +84,8 @@ class States {
  Buttons("Queue","History","Authority","Settings","All","Minimize","Maximize","Close","SideToggle","Refresh","Pause","Inspect","New","Up","Down","Cancel","Copy","ShowReport");
  ((Button)w.FindName("Clear")).Visibility=Visibility.Visible; w.UpdateLayout();
  Buttons("Clear");
+ ((Button)w.FindName("Reply")).IsEnabled=true;
+ Buttons("Reply");
  var row=(ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(1);
  MouseMove(row,"AbsoluteMove");Check(row.IsMouseOver,"row hover");
  row.IsSelected=true;Check(list.SelectedIndex==1,"row select");Save("selected");
@@ -92,16 +94,24 @@ class States {
  ((UIElement)w.FindName("Options")).Visibility=Visibility.Visible;
  var fields=(StackPanel)w.FindName("Fields");
  var mode=new RadioButton{Name="ModeTitle",Content="任务标题"};
- var mode2=new RadioButton{Name="ModeWindow",Content="窗口长报告"};
+ var mode2=new RadioButton{Name="ModeService",Content="程序内回传"};
  var startup=new CheckBox{Name="AutoStart",Content="登录后启动"};
  var input=new TextBox{Name="Input", Text="6"};
  fields.Children.Add(mode);fields.Children.Add(mode2);fields.Children.Add(startup);fields.Children.Add(input);w.UpdateLayout();
  Exercise(mode);Check(mode.IsChecked==true,"select title");
- Exercise(mode2);Check(mode2.IsChecked==true && mode.IsChecked==false,"select window");
+ Exercise(mode2);Check(mode2.IsChecked==true && mode.IsChecked==false,"select service");
  Exercise(startup);Check(startup.IsChecked==true,"switch on");
  Exercise(startup);Check(startup.IsChecked==false,"switch off");
  MouseMove(input,"AbsoluteMove");Check(input.IsMouseOver,"text hover");
  MouseMove(null,"AbsoluteMove");Check(!input.IsMouseOver,"text leave");
+ fields.Children.Clear();
+ var rowButtons=new WrapPanel();
+ fields.Children.Add(rowButtons);
+ foreach(string title in new[]{"通过并回传","失败并回传","受阻并回传","3 秒","6 秒","10 秒","30 秒"})
+ {
+    var btn=new Button {Content=title,Name="Choice"+rowButtons.Children.Count};
+    rowButtons.Children.Add(btn);w.UpdateLayout();Exercise(btn);
+ }
  w.Close();Console.WriteLine("PASS "+count+" panel checks");return 0;
  }catch(Exception e){Console.WriteLine(e);return 1;}
  }

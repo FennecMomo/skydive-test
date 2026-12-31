@@ -141,6 +141,7 @@
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
      <StackPanel>
       <Button x:Name="Queue" Tag="&#xE8FD;" Content="任务队列" Style="{StaticResource Nav}"/>
+      <Button x:Name="Reply" Tag="&#xE8A7;" Content="任务回传" Style="{StaticResource Nav}" IsEnabled="False"/>
       <Button x:Name="History" Tag="&#xE81C;" Content="执行历史" Style="{StaticResource Nav}"/>
       <Border Height="1" Margin="10,14,10,14" Background="#1D363545"/>
       <TextBlock Text="项目" Margin="13,0,0,9" FontWeight="SemiBold"/>
@@ -205,7 +206,7 @@
           <WrapPanel x:Name="Actions" Margin="-3,4,0,12">
            <Button x:Name="Up" Tag="&#xE74A;" ToolTip="上移" AutomationProperties.Name="上移"/>
            <Button x:Name="Down" Tag="&#xE74B;" ToolTip="下移" AutomationProperties.Name="下移"/>
-           <Button x:Name="ShowReport" Content="回传窗口" Tag="&#xE8A7;"/>
+           <Button x:Name="ShowReport" Content="填写回传" Tag="&#xE8A7;"/>
            <Button x:Name="Cancel" Content="取消任务" Foreground="#A4362C" Tag="&#xE711;"/>
            <Button x:Name="Copy" Content="复制结果" Tag="&#xE8C8;"/>
           </WrapPanel>

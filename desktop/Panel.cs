@@ -144,6 +144,8 @@ sealed class Dashboard
     bool loading,rendering,details=true,disposed;
     string page="Queue",project="",selection="",signature="",detailKey="",projectsKey="";
     Obj snapshot;
+    string reportTarget="", reportRequest="", draftId="", draft="";
+    bool submitting;
     List<Row> rows=new List<Row>();
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int value,int n);
 
@@ -194,6 +196,8 @@ sealed class Dashboard
         B("Clear").Click+=delegate{search.Clear();search.Focus();};
         B("Queue").Click+=delegate{Navigate("Queue");};
         B("History").Click+=delegate{Navigate("History");};
+        B("Reply").Click+=delegate{Navigate("Reply");};
+        B("ShowReport").Click+=delegate{if(selection==reportTarget)Navigate("Reply");};
         B("Settings").Click+=delegate{Navigate("Settings");};
         B("New").Click+=delegate{Navigate("New");};
         B("All").Click+=delegate{ChooseProject("");};
@@ -203,8 +207,8 @@ sealed class Dashboard
         B("Pause").Click+=delegate{if(snapshot!=null)Action(Flag(snapshot,"paused")?"resume":"pause",null);};
         B("Authority").Click+=delegate{Action("authorize",null);};
         B("Copy").Click+=delegate{try{Clipboard.SetText(Get<TextBox>("Report").Text);}catch(Exception e){Alert(e.Message);}};
-        foreach(string n in new[]{"Up","Down","Cancel","ShowReport"}){
-            string op=n=="ShowReport"?"report":n.ToLowerInvariant();
+        foreach(string n in new[]{"Up","Down","Cancel"}){
+            string op=n.ToLowerInvariant();
             B(n).Click+=delegate{
                 var key=selection;
                 if(key!=""&&(op!="cancel"||Confirm("取消当前选中的任务？已执行的操作无法撤销。")))Action(op,new{taskId=key});
@@ -241,6 +245,19 @@ sealed class Dashboard
             snapshot=s;
             if(probe)Alert("");
             if(S(s,"fault")!="")Alert(S(s,"fault"));
+            reportTarget=S(s,"reportTask");
+            B("Reply").IsEnabled=reportTarget!="" && !submitting;
+            string request=S(s,"reportPage");
+            if(!submitting && reportTarget!="" && request!="" && reportRequest!=request){
+                reportRequest=request;
+                Navigate("Reply");
+                return;
+            }
+            if(page=="Reply" && reportTarget!=draftId && !submitting){
+                Navigate("Queue");
+                Alert("原任务已结束，回传已关闭。");
+                return;
+            }
             Render();
         }catch(Exception e){Alert(e.Message);}
         finally{loading=false;}
@@ -259,12 +276,12 @@ sealed class Dashboard
         string authText=auth=="busy"?"助手运行中":State(auth);
         if (auth=="authorized" && DateTime.TryParse(expires,out expiry))authText+=" 至 "+expiry.ToString("HH:mm");
         Label("State",(paused?"调度已暂停":"服务在线")+"    ·    Skydive "+probe+"    ·    "+authText);
-        Label("Location",page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
+        Label("Location",page=="Reply"?"任务回传":page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
         Show("Chevron",Browsing);Show("CurrentProject",Browsing);Show("Tools",Browsing);
         Show("Workspace",Browsing);Show("Options",!Browsing);
         search.IsEnabled=Browsing;
         Label("CurrentProject",project==""?"全部项目":project);
-        foreach(var name in new[]{"Queue","History","Settings"})Highlight(B(name),page==name);
+        foreach(var name in new[]{"Queue","History","Settings","Reply"})Highlight(B(name),page==name);
         Highlight(B("All"),project=="");
         var jobs=((System.Collections.IEnumerable)snapshot["jobs"]).Cast<Obj>().Select(j=>new Row{Job=j}).ToList();
         var projects=jobs.Select(j=>j.Project).Distinct().ToArray();
@@ -343,7 +360,7 @@ sealed class Dashboard
                 Fact("恢复次数",N(result??progress,"retryCount")+" 次重试，"+N(result??progress,"continueCount")+" 次继续");
             Show("Actions",true);Show("Up",pos>0);Show("Down",pos>0);
             B("Up").IsEnabled=pos>1;B("Down").IsEnabled=pos<N(snapshot,"waiting");
-            Show("ShowReport",!row.Ended&&pos==0&&S(progress,"replyWindow")!="");
+            Show("ShowReport",!row.Ended&&pos==0&&row.Id==reportTarget);
             Show("Cancel",!row.Ended);B("Cancel").IsEnabled=!Flag(data,"cancelRequested");
             string report=(S(result,"report")+"\n"+S(result,"detail")).Trim();
             if(report=="" && S(progress,"waitReason")!="")report=State(S(progress,"waitReason"));
@@ -374,12 +391,68 @@ sealed class Dashboard
     System.Windows.Controls.Primitives.UniformGrid Mode(string selectedMode)
     {
         var c=new System.Windows.Controls.Primitives.UniformGrid{Rows=1};
-        foreach(string mode in new[]{"Auto","Window","Title"})
+        if(selectedMode=="Window") selectedMode="Service";
+        foreach(string mode in new[]{"Auto","Service","Title"})
             c.Children.Add(new RadioButton{Name="Mode"+mode, Tag=mode, IsChecked=selectedMode==mode,
-                Content=mode=="Auto"?"自动选择":mode=="Title"?"任务标题":"窗口长报告"});
+                Content=mode=="Auto"?"自动选择":mode=="Title"?"任务标题":"程序内回传"});
         return c;
     }
     static string ModeValue(System.Windows.Controls.Primitives.UniformGrid c){return (string)c.Children.OfType<RadioButton>().Single(r=>r.IsChecked==true).Tag;}
+    void BuildReply(WrapPanel actions)
+    {
+        string key=reportTarget;
+        if(key.Length!=32){Heading("没有等待回传的任务");return;}
+        if(draftId!=key){ draftId=key; draft=""; }
+        var task=((System.Collections.IEnumerable)snapshot["jobs"]).Cast<Obj>().FirstOrDefault(x=>S(x,"taskId")==key);
+        Heading("当前任务  "+key.Substring(0,8).ToUpperInvariant());
+        fields.Children.Add(new TextBlock{Text=S(task,"task"),TextWrapping=TextWrapping.Wrap,MaxHeight=80,
+            TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,0,0,16)});
+        Heading("实际结果");
+        var body=new TextBox{Name="ReplyText",Text=draft,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
+            VerticalContentAlignment=VerticalAlignment.Top,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            Height=204,MaxLength=24000,Padding=new Thickness(14,10,14,10)};
+        AutomationProperties.SetName(body,"实际结果");
+        body.TextChanged+=delegate{if(draftId==key)draft=body.Text;};
+        fields.Children.Add(body);
+        foreach(var verdict in new[]{"passed","failed","blocked"}){
+            string v=verdict;
+            var b=Command("Reply"+v,v=="passed"?"通过并回传":v=="failed"?"失败并回传":"受阻并回传",
+                v=="passed",async delegate{
+                    if(submitting||reportTarget!=key||draftId!=key)return;
+                    if(String.IsNullOrWhiteSpace(body.Text)){Alert("请先填写实际结果。");body.Focus();return;}
+                    submitting=true;
+                    actions.IsEnabled=false;
+                    body.IsReadOnly=true;
+                    try{
+                        var receipt=await PanelApp.Request("submit_report",new{taskId=key,text=body.Text,verdict=v});
+                        if(!Flag(receipt,"received")||S(receipt,"taskId")!=key)throw new IOException("未确认回传，请核对原任务。");
+                        draft=draftId=reportTarget="";
+                        B("Reply").IsEnabled=false;
+                        Navigate("Queue");
+                    }catch(Exception e){Alert(e.Message);}
+                    finally{submitting=false;actions.IsEnabled=true;body.IsReadOnly=false;}
+                });
+            if(v=="failed")b.Foreground=Color("#A4362C");
+            actions.Children.Add(b);
+        }
+        body.Loaded+=delegate{body.Focus();body.CaretIndex=body.Text.Length;};
+    }
+    FrameworkElement DurationField(TextBox value)
+    {
+        var line=new DockPanel();
+        foreach(int seconds in new[]{30,10,6,3}){
+            int n=seconds;
+            var preset=Command("Seconds"+n,n+" 秒",false,delegate{value.Text=n.ToString();});
+            preset.Padding=new Thickness(10,0,10,0);
+            preset.Margin=new Thickness(7,0,0,0);
+            DockPanel.SetDock(preset,Dock.Right);
+            line.Children.Add(preset);
+        }
+        AutomationProperties.SetName(value,"鼠标占用提醒秒数");
+        value.ToolTip="1–120 秒，检测到键鼠输入后重新倒计时";
+        line.Children.Add(value);
+        return line;
+    }
     void BuildForm()
     {
         Get<ScrollViewer>("Options").ScrollToTop();
@@ -387,7 +460,8 @@ sealed class Dashboard
         Obj cfg=Data(snapshot,"settings");
         var actions=new WrapPanel{Margin=new Thickness(0,20,0,10)};
         var mode=Mode(S(cfg,"replyMode"));
-        if(page=="New")
+        if(page=="Reply")BuildReply(actions);
+        else if(page=="New")
         {
             Heading("桌面测试");
             var name=new TextBox{Name="ProjectName",Text=project,MaxLength=100};
@@ -415,7 +489,10 @@ sealed class Dashboard
             Heading("任务调度");
             var boxes=new Dictionary<string,TextBox>();
             Action<string,string> add=delegate(string k,string label){var t=new TextBox{Name=k,Text=S(cfg,k),MaxLength=5};boxes[k]=t;Field(label,t);};
-            add("countdown","空闲倒计时（秒）"); add("timeout","任务超时（秒）");add("reconnect","重连等待（秒）");
+            var duration=new TextBox{Name="countdown",Text=S(cfg,"countdown"),MaxLength=3};
+            boxes["countdown"]=duration;
+            Field("鼠标占用提醒（秒）",DurationField(duration));
+            add("timeout","任务超时（秒）");add("reconnect","重连等待（秒）");
             add("retries","连接重试上限");add("continues","额度提醒继续上限");
             Field("默认回传方式",mode);
             Heading("服务");

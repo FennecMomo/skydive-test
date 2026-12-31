@@ -10,9 +10,16 @@ abstract class TestWindow : Form
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint option);
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
-    protected static readonly Color Ink = Color.FromArgb(21, 38, 62);
-    protected static readonly Color Blue = Color.FromArgb(24, 82, 182);
+    protected static readonly Color Ink = Color.FromArgb(41, 43, 50);
+    protected static readonly Color Accent = Color.FromArgb(190, 73, 34);
     protected readonly Rectangle Area;
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2;
+        DwmSetWindowAttribute(Handle,33,ref round,4);
+    }
     readonly double scale;
     protected int Px(double value) { return (int)Math.Round(value * scale); }
     protected TestWindow(int width, int height, bool borderless)
@@ -45,39 +52,85 @@ abstract class TestWindow : Form
     protected override void OnPaintBackground(PaintEventArgs e)
     {
         if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var bottom = BackColor == Color.White ? Color.FromArgb(235, 241, 249) : Color.FromArgb(15, 30, 52);
-        using (var brush = new LinearGradientBrush(ClientRectangle, BackColor, bottom, 80f))
-            e.Graphics.FillRectangle(brush, ClientRectangle);
-    }
-    protected Button ActionButton(string label, int x, int y, int w, Color bg, Color fg, EventHandler click)
-    {
-        var button = Add(new Button(), label, x, y, w, 46, 17, true);
-        button.FlatStyle = FlatStyle.Flat;
-        button.FlatAppearance.BorderSize = 0;
-        button.Cursor = Cursors.Hand;
-        button.BackColor = bg;
-        button.ForeColor = fg;
-        button.FlatAppearance.MouseOverBackColor = bg.GetBrightness() > .75f ?
-            Color.FromArgb(196, 217, 247) : Color.FromArgb(bg.R + 18, bg.G + 24, bg.B + 22);
-        button.FlatAppearance.MouseDownBackColor = bg.GetBrightness() > .75f ?
-            Color.FromArgb(167, 198, 239) : ControlPaint.Dark(bg, .15f);
-        button.MouseEnter += delegate { if (button.Enabled) button.BackColor = button.FlatAppearance.MouseOverBackColor; };
-        button.MouseLeave += delegate { button.BackColor = bg; };
-        button.EnabledChanged += delegate { if (!button.Enabled) button.BackColor = bg; };
-        button.Paint += delegate(object sender, PaintEventArgs e)
+        var g=e.Graphics;
+        g.SmoothingMode=SmoothingMode.AntiAlias;
+        using(var brush=new LinearGradientBrush(ClientRectangle, Color.FromArgb(206,215,234), Color.FromArgb(250,222,203),18f))
         {
-            if (!button.Enabled)
+            brush.InterpolationColors=new ColorBlend {
+                Positions=new float[]{0,.5f,1},Colors=new[]{Color.FromArgb(206,215,234),Color.FromArgb(232,227,235),Color.FromArgb(250,222,203)}};
+            g.FillRectangle(brush,ClientRectangle);
+        }
+        int top=Px(54), edge=Px(6);
+        if(ClientSize.Height<=top+edge)return;
+        var inner=new Rectangle(edge,top,ClientSize.Width-2*edge,ClientSize.Height-top-edge);
+        using(var mask=Round(inner,Px(10)))
+        using(var brush=new LinearGradientBrush(inner,Color.FromArgb(255,254,254),Color.FromArgb(246,246,249),80f))
+            g.FillPath(brush,mask);
+        var state=g.Save();
+        g.TranslateTransform(Px(19),Px(13));g.ScaleTransform((float)scale/4.5f,(float)scale/4.5f);
+        using(var wing=new LinearGradientBrush(new Rectangle(0,0,128,128),Color.FromArgb(255,171,97),Color.FromArgb(222,77,37),70f))
+        using(var fold=new SolidBrush(Color.FromArgb(159,54,25)))
+        {
+            g.FillPolygon(fold,new[]{new Point(4,39),new Point(123,12),new Point(59,116),new Point(45,72)});
+            g.FillPolygon(wing,new[]{new Point(4,39),new Point(123,12),new Point(45,72)});
+            g.FillPolygon(Brushes.Bisque,new[]{new Point(45,72),new Point(123,12),new Point(60,69),new Point(59,116)});
+            g.FillPolygon(wing,new[]{new Point(60,69),new Point(123,12),new Point(104,103)});
+        }
+        g.Restore(state);
+    }
+    static GraphicsPath Round(Rectangle b,int radius)
+    {
+        int d=Math.Max(1,Math.Min(radius*2,Math.Min(b.Width,b.Height)));
+        var path=new GraphicsPath();
+        path.AddArc(b.Left,b.Top,d,d,180,90);
+        path.AddArc(b.Right-d,b.Top,d,d,270,90);
+        path.AddArc(b.Right-d,b.Bottom-d,d,d,0,90);
+        path.AddArc(b.Left,b.Bottom-d,d,d,90,90);
+        path.CloseFigure();return path;
+    }
+    sealed class ActionControl : Button
+    {
+        bool over,down;
+        internal Color BaseFill;
+        internal int Radius;
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);over=true;Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);over=false;Invalidate();}
+        protected override void OnMouseDown(MouseEventArgs e){base.OnMouseDown(e);down=e.Button==MouseButtons.Left;Invalidate();}
+        protected override void OnMouseUp(MouseEventArgs e){down=false;Invalidate();base.OnMouseUp(e);}
+        protected override void OnMouseCaptureChanged(EventArgs e){base.OnMouseCaptureChanged(e);down=false;Invalidate();}
+        protected override void OnKeyDown(KeyEventArgs e){base.OnKeyDown(e);if(e.KeyCode==Keys.Space)down=true;Invalidate();}
+        protected override void OnKeyUp(KeyEventArgs e){down=false;Invalidate();base.OnKeyUp(e);}
+        protected override void OnLostFocus(EventArgs e){base.OnLostFocus(e);down=false;Invalidate();}
+        protected override void OnEnabledChanged(EventArgs e){base.OnEnabledChanged(e);over=down=false;Invalidate();}
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            Color bg=Enabled?BaseFill:Color.FromArgb(234,235,239);
+            bool primary=bg==Accent;
+            if(Enabled && down && (over || Focused))bg=primary?Color.FromArgb(151,51,21):Color.FromArgb(205,209,219);
+            else if(Enabled && over)bg=primary?Color.FromArgb(207,83,38):Color.FromArgb(226,226,235);
+            using(var shape=Round(ClientRectangle,Radius))
+            using(var brush=new LinearGradientBrush(ClientRectangle,ControlPaint.Light(bg,.06f),bg,80f))
             {
-                e.Graphics.Clear(Color.FromArgb(213, 222, 233));
-                TextRenderer.DrawText(e.Graphics, button.Text, button.Font, button.ClientRectangle, Color.FromArgb(80, 96, 116),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                g.FillPath(brush,shape);
+                if(Focused && ShowFocusCues)g.DrawPath(Pens.SlateGray,shape);
             }
-            using (var brush = new LinearGradientBrush(button.ClientRectangle,
-                Color.FromArgb(18, Color.White), Color.FromArgb(13, Color.Black), 90f))
-                e.Graphics.FillRectangle(brush, button.ClientRectangle);
-        };
-        button.Click += click;
-        return button;
+            TextRenderer.DrawText(g,Text,Font,ClientRectangle,Enabled?ForeColor:Color.FromArgb(131,135,148),
+                TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix);
+        }
+    }
+    protected Button ActionButton(string label,int x,int y,int w,Color bg,Color fg,EventHandler click)
+    {
+        var b=Add(new ActionControl{BaseFill=bg,Radius=Px(8),FlatStyle=FlatStyle.Flat},label,x,y,w,38,15,false);
+        b.FlatAppearance.BorderSize=0;
+        b.BackColor=Color.Transparent;b.ForeColor=fg;
+        b.Cursor=Cursors.Hand;b.Click+=click;
+        return b;
+    }
+    protected Label Header(string text)
+    {
+        return Add(new Label{TextAlign=ContentAlignment.MiddleLeft},text,55,5,420,44,18,true);
     }
 }
 
@@ -91,7 +144,18 @@ sealed class CountdownWindow : TestWindow
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     protected override bool ShowWithoutActivation { get { return true; } }
     readonly Label counter;
-    readonly Panel progress;
+    readonly Bar progress;
+    sealed class Bar : Control
+    {
+        internal double Fraction=1;
+        internal Bar(){ DoubleBuffered=true; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Color.FromArgb(227,226,231));
+            using (var brush=new LinearGradientBrush(ClientRectangle,Color.FromArgb(242,156,95),Accent,0f))
+                e.Graphics.FillRectangle(brush,0,0,(int)(Width*Fraction),Height);
+        }
+    }
     readonly int seconds;
     readonly Stopwatch total = new Stopwatch(), quiet = new Stopwatch();
     uint last;
@@ -103,22 +167,19 @@ sealed class CountdownWindow : TestWindow
         if (!GetLastInputInfo(ref state)) throw new InvalidOperationException("无法确认桌面输入状态。");
         return state.time;
     }
-    internal CountdownWindow(int seconds) : base(680, 270, true)
+    internal CountdownWindow(int seconds) : base(530, 231, true)
     {
         this.seconds = seconds;
         Text = "Skydive 操作提醒";
         TopMost = true;
         ShowInTaskbar = false;
-        BackColor = Ink;
-        ForeColor = Color.White;
-        var yellow = Color.FromArgb(255, 210, 91);
-        Add(new Label { TextAlign = ContentAlignment.MiddleCenter }, "Skydive 即将操作鼠标和键盘", 14, 22, 652, 54, 34, true);
-        Add(new Label { TextAlign = ContentAlignment.MiddleCenter }, "请暂停操作，等待测试结束。移动鼠标或按键将重新倒计时。", 16, 79, 648, 38, 20, false);
-        counter = Add(new Label { TextAlign = ContentAlignment.MiddleCenter }, seconds + " 秒后开始", 10, 120, 660, 60, 37, true);
-        counter.ForeColor = yellow;
-        ActionButton("取消本次测试", 246, 194, 188, Color.White, Ink, delegate { Close(); });
-        progress = Add(new Panel(), "", 0, 263, 680, 7, 14, false);
-        progress.BackColor = yellow;
+        Header("Skydive");
+        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"即将使用鼠标和键盘",26,72,350,37,23,true);
+        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"移动鼠标或按键会重新倒计时。",27,113,360,28,15,false).ForeColor=Color.FromArgb(91,94,105);
+        counter=Add(new Label{TextAlign=ContentAlignment.MiddleRight},seconds+" 秒",358,70,143,65,34,true);
+        counter.ForeColor=Accent;
+        progress=Add(new Bar(),"",30,147,470,5,12,false);
+        ActionButton("取消本次测试",368,169,132,Color.FromArgb(232,232,239),Ink,delegate {Close();});
     }
     internal void Begin()
     {
@@ -154,17 +215,19 @@ sealed class CountdownWindow : TestWindow
             Close();
             return;
         }
-        counter.Text = Math.Ceiling(left) + " 秒后开始";
-        progress.Width = (int)Math.Round(ClientSize.Width * left / seconds);
+        counter.Text = Math.Ceiling(left) + " 秒";
+        progress.Fraction = left / seconds; progress.Invalidate();
     }
 }
 
-sealed class ReportWindow : TestWindow
+sealed class ReportWindow : TestWindow, IReportChannel
 {
     internal readonly TextBox Notes;
-    internal string Verdict, Report;
+    public string Verdict { get; private set; }
+    public string Report { get; private set; }
+    public string Source { get { return "window"; } }
     bool armed;
-    internal bool Armed
+    public bool Armed
     {
         get { return armed; }
         set
@@ -175,21 +238,21 @@ sealed class ReportWindow : TestWindow
     }
     readonly Label label;
     protected override bool ShowWithoutActivation { get { return true; } }
-    internal ReportWindow(string token) : base(464, 272, false)
+    internal ReportWindow(string token) : base(520, 304, false)
     {
-        Text = "测试回传 " + token;
+        Text = "测试回传 " + token; ShowIcon=false;
         Location = new Point(Area.Right - Width - Px(18), Area.Bottom - Height - Px(18));
-        label = Add(new Label { TextAlign = ContentAlignment.MiddleLeft }, "测试回传 " + token, 20, 10, 425, 41, 23, true);
+        label = Header(Text);
         Notes = Add(new TextBox {
             Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
             AccessibleName = "实际测试结果和未测项", MaxLength = 24000, BorderStyle = BorderStyle.Fixed3D
-        }, "", 22, 60, 420, 128, 17, false);
-        ActionButton("通过并回传", 22, 206, 132, Blue, Color.White, delegate { Submit("passed"); });
-        ActionButton("失败并回传", 166, 206, 132, Color.FromArgb(163, 46, 48), Color.White, delegate { Submit("failed"); });
-        ActionButton("受阻并回传", 310, 206, 132, Color.FromArgb(224, 232, 242), Ink, delegate { Submit("blocked"); });
+        }, "",24,74,472,156,16,false);
+        ActionButton("通过并回传",24,245,148,Accent,Color.White,delegate { Submit("passed"); });
+        ActionButton("失败并回传",186,245,148,Color.FromArgb(248,231,226),Color.FromArgb(157,52,38),delegate { Submit("failed"); });
+        ActionButton("受阻并回传",348,245,148,Color.FromArgb(231,232,238),Ink,delegate { Submit("blocked"); });
         Armed = false;
     }
-    internal void WaitForReconnect()
+    public void WaitForReconnect()
     {
         if (Verdict != null) return;
         Armed = true;

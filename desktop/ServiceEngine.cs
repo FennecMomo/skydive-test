@@ -11,7 +11,7 @@ sealed partial class SkydiveSession
 {
     sealed class Command
     {
-        public string cmd, id;
+        public string cmd, id, verdict, text, receipt;
         public int minutes;
         public Request request;
     }
@@ -38,7 +38,8 @@ sealed partial class SkydiveSession
         if (r.phase == "finished") return;
         Publish(new { @event = "phase", id = r.runId, stage = r.phase,
             progress = new { r.replyWindow, r.replyMode, r.skydivePid, r.taskId, r.executionState, r.taskStore,
-                r.waitReason, r.sendAttempted, r.sent, r.accepted, r.retryCount, r.continueCount, r.lastNotice, r.reconnectAttempts } });
+                r.waitReason, r.sendAttempted, r.sent, r.accepted, r.retryCount, r.continueCount, r.lastNotice,
+                r.reconnectAttempts, r.launchMethod, r.guideSteps } });
     }
     static void Authorize(int minutes)
     {
@@ -63,15 +64,13 @@ sealed partial class SkydiveSession
             return;
         }
         if (cmd.cmd == "cancel" && activeId == cmd.id) ServiceCancelled = true;
-        if (cmd.cmd == "report" && activeId == cmd.id)
+        if (cmd.cmd == "reply")
         {
-            foreach (Form f in Application.OpenForms)
-                if (f is ReportWindow && f.Visible)
-                {
-                    f.WindowState = FormWindowState.Normal;
-                    f.Activate();
-                    break;
-                }
+            var receiver=ServiceReport.Current;
+            bool accepted=activeId==cmd.id && !AbortRequested && receiver!=null &&
+                receiver.Accept(cmd.id,cmd.verdict,cmd.text);
+            Publish(new { @event="receipt", id=cmd.id, receipt=cmd.receipt, accepted=accepted });
+            return;
         }
         if (activeId != null || quitEngine) return;
         if (cmd.cmd == "authorize") { Authorize(cmd.minutes); return; }
@@ -116,6 +115,7 @@ sealed partial class SkydiveSession
     {
         if (parent != ProcessParent(Self) || SkydiveBridge.Birth(parent) == 0) return 2;
         daemon = parent;
+        ServiceReport.ShowPage = delegate(string id) { Publish(new { @event="request_page", id=id }); };
         using (var root = new Control())
         using (var pulse = new System.Windows.Forms.Timer { Interval = 600 })
         {

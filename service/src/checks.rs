@@ -58,6 +58,46 @@ fn reorder_persists_and_expiration_skips_queue() {
     });
 }
 #[test]
+fn route_only_the_current_service_report() {
+    in_dir(|path| {
+        let mut q = Queue::load(path).unwrap();
+        q.configure(|s| s.countdown = 120).unwrap();
+        assert!(q.configure(|s| s.countdown = 121).is_err());
+        for mode in ["Window", "Service"] {
+            let input = Input {
+                reply_mode: mode.into(),
+                ..sample(mode)
+            };
+            let id = q.submit(mode.into(), input).unwrap()["taskId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let j = q.get(&id).unwrap();
+            assert!(!j.accepting());
+            let cmd = j.command(&q.cfg);
+            assert_eq!(cmd["request"]["replyMode"], "Service");
+            assert_eq!(cmd["request"]["countdown"], 120);
+            q.update(&id, |j| {
+                j.started = Some(now());
+                j.phase("running", "submitted");
+                j.progress = json!({"sendAttempted":true,"replyMode":"Service"});
+            })
+            .unwrap();
+            assert!(q.active().unwrap().accepting());
+            q.update(&id, |j| j.phase("running", "report_received"))
+                .unwrap();
+            assert!(!q.get(&id).unwrap().accepting());
+            q.update(&id, |j| {
+                j.finish("completed", "passed", json!({"reportSource":"service"}))
+            })
+            .unwrap();
+            assert!(!q.get(&id).unwrap().accepting());
+        }
+        q.configure(|s| s.countdown = 1).unwrap();
+        assert_eq!(q.cfg.countdown, 1);
+    });
+}
+#[test]
 fn transactional_rollback() {
     in_dir(|path| {
         let store = Store::open(path).unwrap();

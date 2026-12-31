@@ -133,7 +133,12 @@ sealed class SkydiveBridge
         try
         {
             var state = probe.WaitFor(f => f.HasComposer || f.Busy, 900);
-            if (state.Setup) { result.status = "setup_required"; return; }
+            if (state.Setup)
+            {
+                result.status = state.GuideButton == null && !state.GuidePage ? "needs_authorization" : "setup_required";
+                result.Note(result.status == "needs_authorization" ? "当前权限无法读取引导控件。" : "检测到引导页，检查模式不会操作。");
+                return;
+            }
             if (state.Busy) { result.lastNotice = state.Notice; result.status = state.Notice ?? "busy"; result.Note(state.BusyDetail()); return; }
             if (state.HasComposer) { result.status = "ready"; return; }
             if (!probe.Alive() || Hosts(probe.pid).Count == 0) { result.status = "unavailable"; return; }
@@ -183,6 +188,16 @@ sealed class SkydiveBridge
         internal AutomationElement Rest, Edit, Stop, Quit, Hide, Submit;
         internal IntPtr SubmitHost;
         internal bool Draft, Active, Menu, Ambiguous, Setup;
+        internal IntPtr GuideHost, HeadingHost;
+        internal AutomationElement GuideButton;
+        internal string GuideLabel, Heading;
+        internal bool GuidePage, NeedsConsent;
+        internal void SetupOn(IntPtr h)
+        {
+            if (GuideHost != IntPtr.Zero && GuideHost != h) Ambiguous = true;
+            GuideHost = h;
+            Setup = true;
+        }
         internal string Notice, ActionName;
         internal AutomationElement ActionButton;
         internal IntPtr ActionHost, NoticeHost;
@@ -229,7 +244,7 @@ sealed class SkydiveBridge
         foreach (var h in Hosts(pid))
         {
             var root = AutomationElement.FromHandle(h);
-            if (root.Current.Name == "Set Up Skydive") state.Setup = true;
+            if (new[]{"Set Up Skydive","设置 Skydive","設定 Skydive"}.Contains(root.Current.Name)) state.SetupOn(h);
             foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition))
             {
                 var info = e.Current;
@@ -259,7 +274,24 @@ sealed class SkydiveBridge
                     state.Submit = e;
                     state.SubmitHost = h;
                 }
-                if (id == "PageScroll" || id == "Next") state.Setup = true;
+                if (id == "PageScroll") { state.SetupOn(h); state.GuidePage = true; }
+                if (id == "Heading" || id == "ShortcutHeading" || id == "TaskbarHeading" || id == "VoiceInstruction")
+                {
+                    // The feedback form also has a Heading. It is not an onboarding page.
+                    if (state.HeadingHost != IntPtr.Zero && state.HeadingHost != h) state.Ambiguous = true;
+                    state.HeadingHost = h;
+                    state.Heading = info.Name;
+                }
+                if (id == "Next" && info.ControlType == ControlType.Button)
+                {
+                    state.SetupOn(h);
+                    if (state.GuideButton != null) state.Ambiguous = true;
+                    state.GuideButton = e;
+                    state.GuideLabel = info.Name;
+                }
+                if (id == "Privacy" || id == "CaptureWaiting" || id == "ScreenAccess" ||
+                    id == "ShortcutChoices" || id == "ControlSpace" || id == "ControlShiftSpace" || id == "ControlAltSpace" ||
+                    info.IsPassword) state.NeedsConsent = true;
                 if (id == "Stop" && info.ControlType == ControlType.Button) state.Stop = e;
                 state.ObserveIndicator(id);
                 if (id == "SavedDraft" && !String.IsNullOrEmpty(info.Name))
@@ -569,6 +601,57 @@ sealed class SkydiveBridge
         const int ElementGone = unchecked((int)0x80040201);
         return ex.ErrorCode == RpcDisconnected || ex.ErrorCode == ServerUnavailable || ex.ErrorCode == ElementGone;
     }
+    internal static bool MayAdvance(string action, string heading, bool consent)
+    {
+        if (consent || String.IsNullOrWhiteSpace(action)) return false;
+        string page = (heading ?? "").Trim().ToLowerInvariant();
+        if (new[]{"sign in","sign-in","log in","permission","allow ","access","privacy","purchase","agree","subscription",
+                  "recording","payment","account","terms","登录","授权","权限","隐私","允许","订阅","购买","同意",
+                  "付款","帐号","账号","录制","条款"}.Any(page.Contains)) return false;
+        switch (action.Trim().ToLowerInvariant())
+        {
+            case "skip": case "skip tutorial": case "skip for now": case "skip practice":
+            case "跳过": case "跳过教程": case "跳过练习": case "暂时跳过": case "略過": return true;
+            case "next": case "continue": case "got it": case "finish": case "done": case "get started":
+            case "下一步": case "继续": case "知道了": case "完成": case "开始使用": case "繼續":
+                return new[]{"skydive","practice","try it","press ","your first task","taskbar","keyboard shortcut","how to stop",
+                    "快捷键","按下","任务栏","练习","试一试","新手引导","操作演示","停止操作"}.Any(page.Contains);
+            default: return false;
+        }
+    }
+    static bool CanAdvance(Frame f)
+    {
+        return f.Setup && f.GuideButton != null && (f.GuidePage || f.HeadingHost == f.GuideHost) &&
+            (f.HeadingHost == IntPtr.Zero || f.HeadingHost == f.GuideHost) && !f.HasComposer && !f.Working && !f.Menu &&
+            !f.Draft && !f.Ambiguous && f.Notice == null && f.ActionButton == null &&
+            MayAdvance(f.GuideLabel, f.Heading, f.NeedsConsent) && f.GuideButton.Current.IsEnabled;
+    }
+    Frame Navigate(Frame f, Task<string> response)
+    {
+        var seen = new HashSet<string>();
+        var stamp = CountdownWindow.LastInput();
+        while (f.Setup && Alive() && !response.IsCompleted && seen.Count < 10)
+        {
+            if (!CanAdvance(f))
+            {
+                f = WaitFor(x => !x.Setup && x.HasComposer || CanAdvance(x) || response.IsCompleted, 1200);
+                if (!CanAdvance(f)) break;
+            }
+            var key = f.Heading + "\n" + f.GuideLabel;
+            if (!seen.Add(key)) break;
+            var confirm = Read();
+            if (!CanAdvance(confirm) || f.GuideHost != confirm.GuideHost || Owner(confirm.GuideHost) != pid ||
+                confirm.Heading != f.Heading || confirm.GuideLabel != f.GuideLabel ||
+                !confirm.GuideButton.GetRuntimeId().SequenceEqual(f.GuideButton.GetRuntimeId()) ||
+                response.IsCompleted || CountdownWindow.LastInput() != stamp) return confirm;
+            Click(confirm.GuideButton);
+            Send("guide");
+            Thread.Sleep(240);
+            f = WaitFor(x => response.IsCompleted || x.HasComposer ||
+                x.Setup && x.GuideButton != null && x.Heading + "\n" + x.GuideLabel != key, 2600);
+        }
+        return f;
+    }
     Frame Discover(Request request, Task<string> response)
     {
         var timer = Stopwatch.StartNew();
@@ -616,9 +699,20 @@ sealed class SkydiveBridge
                 Send("disconnected 无法读取 Skydive 控件，未发送任务。请检查桌面和连接状态。");
                 return;
             }
+            if (initial.Setup && !request.check)
+            {
+                initial = Navigate(initial, response);
+                if (response.IsCompleted) { Send("end untouched"); return; }
+                if (!initial.Setup && !initial.HasComposer && !initial.Busy)
+                {
+                    Send("wake");
+                    initial = Discover(request,response);
+                    if (initial == null) { Send("disconnected 引导结束后没有找到输入框，未发送任务。"); return; }
+                }
+            }
             if (initial.Setup)
             {
-                Send("setup Skydive 显示设置向导。请先在本机完成设置，再发送任务。本次未发送。");
+                Send("setup Skydive 需要本人确认或当前引导页无法识别，已保留现场，未发送任务。");
                 return;
             }
             if (initial.Notice != null) Send("notice " + initial.Notice);
@@ -629,7 +723,7 @@ sealed class SkydiveBridge
                     Send("ready 已识别本会话上次未回传的测试草稿，检查未改动内容。仅下一条不同的测试可以接续。");
                     return;
                 }
-                if (SkydiveTest.Prompt(request.task, TimedOut.Code, request.replyMode == "Title", request.json) == TimedOut.Text)
+                if (SkydiveTest.Prompt(request, TimedOut.Code) == TimedOut.Text)
                 {
                     Send("busy 上一条测试未回传，未重复发送相同指令。请先查看现场，再从新的断点继续。");
                     return;
@@ -647,7 +741,7 @@ sealed class SkydiveBridge
             response = input.ReadLineAsync();
             if (System.Windows.Forms.Cursor.Position != new System.Drawing.Point(request.cursorX, request.cursorY))
                 throw new InvalidOperationException("倒计时结束后鼠标位置发生变化，未发送任务。");
-            string prompt = SkydiveTest.Prompt(request.task, code, request.replyMode == "Title", request.json);
+            string prompt = SkydiveTest.Prompt(request,code);
             if (!Dispatch(Read(), prompt, response)) { Send("end untouched"); return; }
             Submitted = new Submission(pid, birth, code, prompt);
             Observe(request, response);

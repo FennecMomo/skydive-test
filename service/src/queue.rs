@@ -51,7 +51,7 @@ impl Default for Settings {
 impl Settings {
     pub fn validate(&self) -> Res<()> {
         for (name, value, min, max) in [
-            ("空闲倒计时", self.countdown, 3, 30),
+            ("鼠标占用提醒秒数", self.countdown, 1, 120),
             ("任务超时", self.timeout, 1, 86400),
             ("重连等待", self.reconnect, 1, 600),
             ("连接重试上限", self.retries, 0, 5),
@@ -63,7 +63,10 @@ impl Settings {
                 return Err(format!("{name}需设置为 {min} 至 {max} 之间的整数。"));
             }
         }
-        if !matches!(self.reply_mode.as_str(), "Window" | "Title" | "Auto") {
+        if !matches!(
+            self.reply_mode.as_str(),
+            "Service" | "Window" | "Title" | "Auto"
+        ) {
             return Err("请选择有效的回传方式。".into());
         }
         Ok(())
@@ -105,8 +108,11 @@ impl Input {
             return Err("任务参数超出范围".into());
         }
         if !matches!(self.format.as_str(), "" | "Text" | "Json")
-            || !matches!(self.reply_mode.as_str(), "" | "Window" | "Title" | "Auto")
-            || self.format == "Json" && self.reply_mode == "Window"
+            || !matches!(
+                self.reply_mode.as_str(),
+                "" | "Service" | "Window" | "Title" | "Auto"
+            )
+            || self.format == "Json" && matches!(self.reply_mode.as_str(), "Service" | "Window")
         {
             return Err("JSON 需要标题回传".into());
         }
@@ -236,6 +242,16 @@ impl Job {
     pub fn active(&self) -> bool {
         self.started.is_some() && !self.terminal()
     }
+    pub fn accepting(&self) -> bool {
+        self.active()
+            && !self.cancel
+            && self.progress["replyMode"] == "Service"
+            && self.progress["sendAttempted"] == true
+            && !matches!(
+                self.stage.as_str(),
+                "finishing" | "verifying" | "report_received"
+            )
+    }
     pub fn target_valid(&self) -> bool {
         self.target.as_ref().is_none_or(|t| {
             Target::find(&self.input.target_window, self.input.target_pid).as_ref() == Ok(t)
@@ -250,6 +266,7 @@ impl Job {
         } else {
             &i.reply_mode
         };
+        let mode = if mode == "Window" { "Service" } else { mode };
         let mut evidence = json!({"targetPid":self.target.as_ref().map_or(0,|t|t.pid)});
         for (k, v) in [
             ("window", &i.target_window),

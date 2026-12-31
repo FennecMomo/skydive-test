@@ -40,7 +40,7 @@ fn tools() -> Value {
  "controlState":{"type":"string","enum":["enabled","disabled","checked","unchecked","selected","unselected","expanded","collapsed","readonly","editable"]},
  "logPath":{"type":"string","description":"仅限被测程序本机 UTF-8 日志绝对路径"},"logContains":{"type":"string"},
  "timeoutSeconds":{"type":"integer","minimum":1,"maximum":86400},
- "replyMode":{"type":"string","enum":["Window","Title","Auto"],"description":"长报告选 Window，短结果选 Title。Auto 在提交前按任务库可用性选择。"},
+ "replyMode":{"type":"string","enum":["Service","Window","Title","Auto"],"description":"长报告选 Service，短结果选 Title。Auto 自动选择，旧 Window 参数映射到主程序内回传。"},
  "format":{"type":"string","enum":["Text","Json"]}});
  p.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
  required.extend(["task","requestId"]);

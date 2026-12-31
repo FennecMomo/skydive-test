@@ -12,6 +12,12 @@ struct Waiter {
     until: Instant,
     reply: Reply,
 }
+struct Receipt {
+    id: String,
+    token: String,
+    reply: Reply,
+    until: Instant,
+}
 struct Runtime {
     q: Queue,
     tx: Tx,
@@ -25,6 +31,8 @@ struct Runtime {
     exit: bool,
     probes: Vec<Reply>,
     probe_until: Option<Instant>,
+    receipt: Option<Receipt>,
+    show_report: Option<(String, String)>,
 }
 impl Runtime {
     fn start(q: Queue, tx: Tx) -> Self {
@@ -41,6 +49,8 @@ impl Runtime {
             exit: false,
             probes: Vec::new(),
             probe_until: None,
+            receipt: None,
+            show_report: None,
         }
     }
     fn engine(&mut self, v: Value) -> Res<()> {
@@ -99,6 +109,14 @@ impl Runtime {
         response["jobs"] = Value::Array(all);
         response["settings"] = json!(self.q.cfg);
         response["autoStart"] = json!(crate::tray::auto_start());
+        if let Some(j) = self.q.active().filter(|j| j.accepting()) {
+            response["reportTask"] = json!(j.id);
+            if let Some((key, token)) = &self.show_report
+                && *key == j.id
+            {
+                response["reportPage"] = json!(token);
+            }
+        }
         response
     }
     fn cancel(&mut self, id: &str) -> Res<Value> {
@@ -246,12 +264,37 @@ impl Runtime {
                 self.summary()
             }
             "cancel" if panel => self.cancel(key)?,
-            "report" if panel => {
-                if self.q.active().is_none_or(|j| j.id != key) {
-                    return Err("当前任务已变化".into());
+            "submit_report" if panel => {
+                let current = self
+                    .q
+                    .active()
+                    .filter(|j| j.accepting() && j.id == key)
+                    .ok_or("该任务已结束或当前没有待回传的任务。")?;
+                if self.receipt.is_some() {
+                    return Err("上一条回传正在确认，请勿重复提交。".into());
                 }
-                self.engine(json!({"cmd":"report","id":key}))?;
-                self.summary()
+                let body = args["text"].as_str().unwrap_or("").trim();
+                let verdict = args["verdict"].as_str().unwrap_or("");
+                if body.is_empty()
+                    || body.contains('\0')
+                    || body.encode_utf16().count() > 24000
+                    || !matches!(verdict, "passed" | "failed" | "blocked")
+                {
+                    return Err("请填写有效的实际结果并选择结论。".into());
+                }
+                let token = id();
+                let msg = json!({"cmd":"reply","id":current.id,"receipt":token,"text":body,"verdict":verdict});
+                self.engine
+                    .as_mut()
+                    .ok_or("本次执行助手已断开")?
+                    .write(msg)?;
+                self.receipt = Some(Receipt {
+                    id: key.into(),
+                    token,
+                    until: Instant::now() + Duration::from_secs(4),
+                    reply: reply.clone(),
+                });
+                return Ok(None);
             }
             "exit" if local => {
                 if self.q.active().is_some() {
@@ -265,6 +308,14 @@ impl Runtime {
         Ok(Some(response))
     }
     fn notify(&mut self) {
+        if self.receipt.as_ref().is_some_and(|r| {
+            r.until <= Instant::now() || self.q.active().is_none_or(|j| j.id != r.id)
+        }) && let Some(r) = self.receipt.take()
+        {
+            let _ = r
+                .reply
+                .send(Err("未收到本次回传确认，请先核对任务历史。".into()));
+        }
         if self.probe_until.is_some_and(|d| d <= Instant::now()) {
             self.finish_probe("unavailable");
         }
@@ -357,7 +408,26 @@ impl Runtime {
         if self.q.active().is_none_or(|j| j.id != key) {
             return Ok(());
         }
-        if kind == "phase" {
+        if kind == "request_page" && self.q.get(key)?.accepting() {
+            self.show_report = Some((key.to_owned(), id()));
+            self.open()?;
+        } else if kind == "receipt" {
+            if self
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.id == key && message["receipt"] == r.token)
+                && let Some(r) = self.receipt.take()
+            {
+                let answer = if message["accepted"] == true {
+                    self.q
+                        .update(key, |j| j.phase("running", "report_received"))?;
+                    Ok(json!({"received":true,"taskId":key}))
+                } else {
+                    Err("接收器已关闭或编号不匹配，未写入。".into())
+                };
+                let _ = r.reply.send(answer);
+            }
+        } else if kind == "phase" {
             let stage = match message["stage"].as_str().unwrap_or("observing") {
                 "waiting" if message["progress"]["executionState"] == "running" => "operating",
                 "waiting" => "observing",
@@ -368,7 +438,12 @@ impl Runtime {
             }
             let status = if matches!(
                 stage,
-                "countdown" | "waiting_reconnect" | "waiting_launch" | "recovering" | "notice"
+                "countdown"
+                    | "waiting_reconnect"
+                    | "waiting_launch"
+                    | "recovering"
+                    | "notice"
+                    | "navigating"
             ) {
                 "waiting"
             } else {
@@ -449,6 +524,7 @@ pub fn run(mut q: Queue, tx: Tx, rx: Receiver<Event>) -> Res<()> {
             .unwrap_or(cleanup)
             .min(cleanup);
         let deadline = deadline.min(s.probe_until.unwrap_or(cleanup));
+        let deadline = deadline.min(s.receipt.as_ref().map_or(cleanup, |r| r.until));
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Rpc { pid, v, reply }) => {
                 let res = s.rpc(pid, v, &reply);
