@@ -111,6 +111,19 @@ partial class States {
         Check(!w.IsVisible && p.ExitCode==(allow?10:20),b.Name+" decision");
         p.Decide(!allow);Check(p.ExitCode==(allow?10:20),"immutable decision");
     }
+    string neg="[开心]还没成功。";
+    Check(DragonCels.Mood(ref neg)=="受阻"&&neg=="还没成功。","negative wins over positive");
+    var example=new Prompt(true,false,true);
+    w=example.View;w.Left=-16000;w.Top=-16000;w.Show();
+    example.Advance(4,true,false);example.Decide(true);
+    for(int i=0;i<6;i++){
+        example.Advance(4.6+i*2.2,true,false);
+        Check(!((TextBlock)w.FindName("Speech")).Text.Contains("["),"hidden mood metadata");
+        example.Advance(5.12+i*2.2,true,false);
+        Check(example.Art.Current==new[]{"mood0","mood1","mood3","idle3","mood2","yes2"}[i],"react "+i);
+        Save("reaction"+i);
+    }
+    w.Close();
     var companion=new Prompt(false,false,true);
     w=companion.View;w.Left=-16000;w.Top=-16000;w.Show();
     int signals=0;companion.Granted=delegate{signals++;};

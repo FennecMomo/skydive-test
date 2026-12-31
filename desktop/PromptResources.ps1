@@ -1,6 +1,9 @@
-# Keep the preview tests and the shipping executable on the same 24 embedded cels.
+# Keep the preview tests and the shipping executable on the same embedded artwork.
 $ErrorActionPreference='Stop'
 "/resource:$PSScriptRoot\Prompt.xaml,Prompt.xaml"
+"/resource:$PSScriptRoot\PlainPrompt.xaml,PlainPrompt.xaml"
+"/resource:$PSScriptRoot\Panel.xaml,MainTheme.xaml"
+"/resource:$PSScriptRoot\Cels\reactions.png,cel.reactions"
 foreach($set in 'idle','climb','tap','keys','yes','no'){
     foreach($i in 0..3){
         $file=Join-Path $PSScriptRoot "Cels\$set$i.png"

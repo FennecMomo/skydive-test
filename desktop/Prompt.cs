@@ -36,6 +36,17 @@ sealed class Prompt
     readonly bool plain,keep;
     bool speaking;
     double startedTalking,voiceUntil,exitAt;
+    string mood="专注";
+    double reactedAt;
+    int example=-1;
+    static readonly string[] Examples={
+        "[思考]我在核对计算器的读数。",
+        "[疑惑]这里还有一个窗口？",
+        "[受阻]没找到刚才的按钮。",
+        "[等待]等一下，界面还在加载。",
+        "[发现]找到结果了，是 42。",
+        "[开心]和预期一致！"
+    };
     string fallback="正在准备…";
     internal Action Granted;
     internal bool Speaking {get{return speaking;}}
@@ -51,18 +62,21 @@ sealed class Prompt
     {
         preview=demo;plain=normal;keep=companion;
         ExitCode=preview?0:20;
-        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Prompt.xaml"))
-            View=(Window)XamlReader.Load(stream);
-        var stage=Get<Canvas>("Stage");
-        if(!plain){Art=new DragonCels();stage.Children.Insert(0,Art);}
-        else{
-            View.Width=410;View.Height=180;stage.Width=410;stage.Height=180;
-            Get<Border>("PlainCard").Visibility=Visibility.Visible;
-            Get<UIElement>("Cloud").Visibility=Get<UIElement>("Question").Visibility=Visibility.Collapsed;
+        if(plain){
+            // The plain dialog consumes the same implicit Button template as the dashboard.
+            var xml=new System.Xml.XmlDocument{XmlResolver=null};
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("MainTheme.xaml"))xml.Load(stream);
+            string theme=xml.GetElementsByTagName("Window.Resources")[0].InnerXml;
+            using(var reader=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("PlainPrompt.xaml")))
+                View=(Window)XamlReader.Parse(reader.ReadToEnd().Replace("<!--PanelTheme-->",theme));
+        }else{
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Prompt.xaml"))
+                View=(Window)XamlReader.Load(stream);
+            Art=new DragonCels();Get<Canvas>("Stage").Children.Insert(0,Art);
+            bubble=Get<Canvas>("Bubble");dot1=Get<Ellipse>("Dot1");dot2=Get<Ellipse>("Dot2");
+            pop=Get<ScaleTransform>("Pop");drift=Get<TranslateTransform>("Float");
         }
         Allow=Get<Button>("Allow");Deny=Get<Button>("Deny");
-        bubble=Get<Canvas>("Bubble");dot1=Get<Ellipse>("Dot1");dot2=Get<Ellipse>("Dot2");
-        pop=Get<ScaleTransform>("Pop");drift=Get<TranslateTransform>("Float");
         Allow.Click+=delegate{Decide(true);};
         Deny.Click+=delegate{Decide(false);};
         View.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Escape)Decide(false);};
@@ -72,7 +86,7 @@ sealed class Prompt
     void Enable(bool ready)
     {
         armed=ready;
-        bubble.IsHitTestVisible=ready;
+        if(!plain)bubble.IsHitTestVisible=ready;
         Allow.IsEnabled=Deny.IsEnabled=ready;
     }
     internal void Decide(bool yes)
@@ -115,6 +129,9 @@ sealed class Prompt
             fallback=text;
             if(elapsed<voiceUntil)return;
         }
+        string next=DragonCels.Mood(ref text);
+        if(String.IsNullOrEmpty(text))return;
+        if(next!=mood){mood=next;reactedAt=elapsed;}
         Get<TextBlock>("Speaker").Text=voice?(preview?"示例播报":"Skydive"):"服务状态";
         Get<TextBlock>("Speech").Text=text;
     }
@@ -185,15 +202,15 @@ sealed class Prompt
         if(speaking){
             double age=time-startedTalking;
             if(preview&&exitAt==0){
-                if(age>=6)Speak("done","预览结束。");
-                else if(age>=3)Speak("voice","算好了，显示的是 42。");
-                else if(age>=.5)Speak("voice","我正在打开计算器。");
+                int index=(int)(age/2.2);
+                if(index>=Examples.Length)Speak("done","预览结束。");
+                else if(index!=example){example=index;Speak("voice",Examples[index]);}
             }
             if(voiceUntil>0&&time>=voiceUntil){voiceUntil=0;Speak("state",fallback);}
             if(exitAt>0 && time>=exitAt){
                 if(reduced||time-exitAt>=(choice==true?DragonCels.HappyEnd:DragonCels.QuietEnd)){Finish();return;}
                 Frame(time+4,time-exitAt);
-            }else Art.Draw(reduced?4:4+age,null);
+            }else Art.React(mood,time-reactedAt,age,reduced);
             return;
         }
         if(!choice.HasValue && time>=(preview?18:120)){Decide(false);return;}
@@ -204,7 +221,6 @@ sealed class Prompt
             return;
         }
         if(!plain && (animate || !armed))Frame(animate?time:4,0);
-        if(plain)bubble.Opacity=1;
         bool ready=time>=(animate&&!plain?DragonCels.Ready:.5);
         if(ready!=armed)Enable(ready);
     }

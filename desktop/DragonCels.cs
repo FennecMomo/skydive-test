@@ -13,6 +13,7 @@ sealed class DragonCels : FrameworkElement
     const int Size = 627;
     internal const double Ready = 3.94, HappyEnd = 1.95, QuietEnd = 2.73;
     static readonly Dictionary<string,int[]> Anchors = new Dictionary<string,int[]> {
+        {"mood",  new[]{322,592,322,592,322,592,322,592}},
         {"idle",  new[]{322,590,322,590,322,590,322,590}},
         {"climb", new[]{312,575,312,566,313,578,312,577}},
         {"tap",   new[]{322,591,322,591,322,591,322,591}},
@@ -44,10 +45,16 @@ sealed class DragonCels : FrameworkElement
         BitmapSource img;
         if (!Images.TryGetValue(name,out img))
         {
+            if(name.StartsWith("mood",StringComparison.Ordinal)){
+                int index=name[4]-'0';
+                img=new CroppedBitmap(Cel("reactions"),new Int32Rect(index%2*Size,index/2*Size,Size,Size));
+                img.Freeze();Images.Add(name,img);return img;
+            }
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("cel."+name)){
                 if(stream==null) throw new InvalidOperationException("缺少动画帧 "+name);
                 var frame=BitmapFrame.Create(stream,BitmapCreateOptions.IgnoreColorProfile,BitmapCacheOption.OnLoad);
-                if(frame.PixelWidth!=Size || frame.PixelHeight!=Size)throw new InvalidOperationException("动画帧尺寸不符");
+                int expected=name=="reactions"?2*Size:Size;
+                if(frame.PixelWidth!=expected || frame.PixelHeight!=expected)throw new InvalidOperationException("动画帧尺寸不符");
                 img=new FormatConvertedBitmap(frame,PixelFormats.Pbgra32,null,0);
                 img.Freeze();
             }
@@ -104,7 +111,7 @@ sealed class DragonCels : FrameworkElement
         if(grip>0){
             Paw(d,palm,Center-grip,l,true,1);Paw(d,palm,Center+grip,r,false,1);
         }else{
-            bool raised=group=="tap" || ((group=="yes" || group=="keys") && slot>=4);
+            bool raised=(group=="mood"&&slot<4) || group=="tap" || ((group=="yes" || group=="keys") && slot>=4);
             double ax=name=="keys1"?163:name=="keys0"?217:name=="keys3"?208:name=="keys2"?221:223;
             double bx=name=="keys1"?459:name=="keys0"?413:420;
             Paw(d,palm,left+ax*Scale,-4.4,true,1.015);
@@ -178,6 +185,9 @@ sealed class DragonCels : FrameworkElement
             Show(d,"yes1",drop,-9*Step(t,1.45,1.78),t<1.405?0:58,
                  36*Accelerate(t,1.45,1.58),36*Accelerate(t,1.40,1.53),1-Step(t,1.73,1.91));
         }
+        HappyFx(d,t);
+    }
+    static void HappyFx(DrawingContext d,double t){
         if(t>.07&&t<1.47){
             double p=(t-.07)/1.4;
             d.PushOpacity(Step(p,0,.13)*(1-Step(p,.6,1)));
@@ -212,6 +222,49 @@ sealed class DragonCels : FrameworkElement
             else Show(d,"no3",y,4*Step(t,1.91,2.51),66,
                  -1.7*Step(t,2.03,2.15)+32.7*Accelerate(t,2.15,2.27),
                  -2*Step(t,2.16,2.29)+34*Accelerate(t,2.29,2.41),1-Step(t,2.42,2.67));
+        }
+    }
+    // Reactions only select artwork. Never use a message to signal a verdict.
+    internal static string Mood(ref string line)
+    {
+        string tag="";
+        if(line.StartsWith("[",StringComparison.Ordinal)){
+            int end=line.IndexOf(']');
+            if(end>1&&end<=6){
+                tag=line.Substring(1,end-1);
+                if(tag=="专注"||tag=="思考"||tag=="疑惑"||tag=="发现"||tag=="开心"||tag=="受阻"||tag=="等待")
+                    line=line.Substring(end+1).Trim();
+                else tag="";
+            }
+        }
+        if(Has(line,"未成功","没成功","失败","未通过","不通过","出错","无法","不一致","没找到","未找到","受阻","超时","错误","failed","error","not found"))return "受阻";
+        if(Has(line,"尚未","还没","未完成","没有","是否","能否","？","?","not yet"))return "疑惑";
+        if(tag!="")return tag;
+        if(Has(line,"等待","等一下","加载中","重连","waiting","loading"))return "等待";
+        if(Has(line,"成功","通过了","完成了","搞定","一致了","算好了","passed","success"))return "开心";
+        if(Has(line,"找到","发现","看到了","显示的是","found"))return "发现";
+        if(Has(line,"检查","核对","分析","想想","确认","checking"))return "思考";
+        return "专注";
+    }
+    static bool Has(string text,params string[] words){
+        foreach(var w in words)if(text.IndexOf(w,StringComparison.OrdinalIgnoreCase)>=0)return true;
+        return false;
+    }
+    internal void React(string mood,double t,double age,bool reduced){
+        if(reduced){Draw(4,null);return;}
+        if(t>2.45||mood=="专注"){Draw(4+age,null);return;}
+        using(var dc=picture.Open()){
+            double beat=Pulse(t,.32,.32);
+            switch(mood){
+                case "思考":Show(dc,t<.12?"tap0":t<.24?"keys2":"mood0",2*beat);break;
+                case "疑惑":Show(dc,t<.14?"keys2":"mood1",3*beat);break;
+                case "发现":
+                    Show(dc,t<.16?"yes0":"mood2",4*Pulse(t,.15,.14));
+                    Spark(dc,Star,Gold,Center+133,261,12*Pulse(t,.54,.49));break;
+                case "开心":Show(dc,t<.17?"yes1":t<.5?"mood2":t<.9?"yes2":"yes1",4*beat);HappyFx(dc,t);break;
+                case "受阻":Show(dc,t<.19?"no0":"mood3",4*Step(t,0,.42));break;
+                default:Show(dc,t<.18?"idle2":t>1.2&&t<1.35?"keys0":"idle3",2*beat);break;
+            }
         }
     }
     internal void Draw(double t,bool? choice)

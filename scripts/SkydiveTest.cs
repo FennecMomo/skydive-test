@@ -117,7 +117,7 @@ static class SkydiveTest
     internal static string Code(Request req) { return req.runId.Substring(0, req.replyMode == "Title" ? 16 : req.replyMode == "Service" ? 8 : 5).ToUpperInvariant(); }
     internal static string Prompt(Request req, string code)
     {
-        string narration=req.showPet?"。操作时请用简短中文多做进度播报。开始、切换步骤和完成关键动作时，若支持向用户发送可见消息，请每次以「【播报】」开头说一句正在做什么或刚看到的结果，限 36 字。不要暴露隐私，不向被测程序输入播报，不为播报新增操作或修改任务标题。最终回传仍严格按以下格式。":"";
+        string narration=req.showPet?"。操作时请用简短中文多做进度播报。开始、切换步骤和完成关键动作时，若支持向用户发送可见消息，请每次使用格式「【播报】[思考]我在核对读数。」方括号内按实际情况从专注、思考、疑惑、发现、开心、受阻、等待中选一个。正文限 36 字，描述正在做什么或刚看到的结果。不要暴露隐私，不向被测程序输入播报，不为播报新增操作或修改任务标题。最终回传仍严格按以下格式。":"";
         return Prompt(req.task+narration,code,req.replyMode == "Title",req.json,req.replyMode == "Service",req.shortcut);
     }
     internal static string Prompt(string task, string code, bool title, bool json, bool service = false, bool shortcut = false)
