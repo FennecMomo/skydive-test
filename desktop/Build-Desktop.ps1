@@ -34,3 +34,5 @@ $refs=@("WindowsBase","PresentationCore","PresentationFramework")|ForEach-Object
 $resources=@("Panel.xaml","Flight.xaml")|ForEach-Object {"/resource:$PSScriptRoot\$_,$_"}
 & "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePanel.exe" /r:System.Xaml.dll /r:System.Web.Extensions.dll $refs $resources "$PSScriptRoot\Panel.cs"
 if($LASTEXITCODE -ne 0){throw 'Cannot build SkydivePanel.exe.'}
+& "$fx\csc.exe" /nologo /codepage:65001 /platform:x64 /optimize+ /target:winexe "/win32icon:$dest\Skydive.ico" "/out:$dest\SkydivePrompt.exe" /r:System.Xaml.dll $refs "/resource:$PSScriptRoot\Prompt.xaml,Prompt.xaml" "$PSScriptRoot\Prompt.cs"
+if($LASTEXITCODE -ne 0){throw 'Cannot build SkydivePrompt.exe.'}

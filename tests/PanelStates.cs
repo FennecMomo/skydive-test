@@ -57,7 +57,8 @@ class States {
     if (key=="New" || key=="AutoStart" || key=="Cancel")Save(key+"-pressed");
     KeyEvent(b,false);
     MouseMove(null,"AbsoluteMove");
-    Check(!b.IsMouseOver && !b.IsPressed,key+" release");
+    Check(!b.IsPressed,key+" release");
+    Check(!b.IsMouseOver,key+" leave. Pointer over "+Mouse.DirectlyOver);
     b.IsEnabled=false;
     Check(!b.IsEnabled,key+" disabled");
     if(key=="Pause")Save(key+"-disabled");
@@ -67,9 +68,59 @@ class States {
  static void Buttons(params string[] names){
     foreach(string name in names)Exercise((Button)w.FindName(name));
  }
+ static Prompt OpenPrompt(bool demo){
+    var p=new Prompt(demo);
+    w=p.View;
+    w.Left=-16000;w.Top=-16000;w.Show();w.UpdateLayout();
+    MouseMove(null,"Activate,AbsoluteMove");
+    return p;
+ }
+ static void PromptChecks(){
+    foreach(bool allow in new[]{true,false}){
+        var p=OpenPrompt(false);
+        var b=allow?p.Allow:p.Deny;
+        p.Advance(2.9,true,false);
+        Check(!p.Allow.IsEnabled && !p.Deny.IsEnabled,"blocked during appearance");
+        p.Decide(true);
+        Check(w.IsVisible && p.ExitCode==20,"early click ignored");
+        Save("prompt-disabled");
+        p.Advance(3.25,true,false);
+        Check(p.Allow.IsEnabled && p.Deny.IsEnabled,"prompt ready");
+        w.UpdateLayout();
+        MouseMove(b,"AbsoluteMove");
+        Check(b.IsMouseOver,b.Name+" hover");Save(b.Name+"-hover");
+        MouseMove(null,"AbsoluteMove");
+        Check(!b.IsMouseOver,b.Name+" leave");
+        MouseMove(b,"AbsoluteMove");
+        KeyEvent(b,true);Check(b.IsPressed,b.Name+" down");Save(b.Name+"-pressed");
+        KeyEvent(b,false);
+        Check(!w.IsVisible && p.ExitCode==(allow?10:20),b.Name+" decision");
+        p.Decide(!allow);Check(p.ExitCode==(allow?10:20),"immutable decision");
+    }
+    var preview=OpenPrompt(true);
+    preview.Advance(3.2,true,false);preview.Decide(true);
+    Check(!w.IsVisible && preview.ExitCode==0,"preview cannot grant");
+    var close=OpenPrompt(false);
+    close.Advance(3.2,true,false);w.Close();close.Decide(true);
+    Check(close.ExitCode==20,"closing cannot grant");
+    var lost=OpenPrompt(false);
+    lost.Advance(5,true,true);
+    Check(!w.IsVisible && lost.ExitCode==20,"parent exit");
+    foreach(bool demo in new[]{true,false}){
+        var p=OpenPrompt(demo);
+        p.Advance(0,false,false);
+        Check(!p.Allow.IsEnabled,"reduced motion guarded");
+        p.Advance(.6,false,false);
+        Check(p.Allow.IsEnabled,"reduced motion ready");
+        double limit=demo?18:120;
+        p.Advance(limit-.01,false,false);Check(w.IsVisible,"before timeout");
+        p.Advance(limit,false,false);
+        Check(!w.IsVisible && p.ExitCode==(demo?0:20),"timeout");
+    }
+ }
  [STAThread] static int Main(string[] args){
  try{
- var app=new Application();
+ var app=new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
  if(args.Length>1) output=args[1];
  using(var f=File.OpenRead(args[0]))w=(Window)XamlReader.Load(f);
  w.WindowStartupLocation=WindowStartupLocation.Manual;w.Left=-20000;w.Top=-20000;w.ShowActivated=false;w.ShowInTaskbar=false;
@@ -91,7 +142,7 @@ class States {
  row.IsSelected=true;Check(list.SelectedIndex==1,"row select");Save("selected");
  list.SelectedIndex=0;Check(!row.IsSelected,"deselect");
  ((UIElement)w.FindName("Workspace")).Visibility=Visibility.Collapsed;
- ((UIElement)w.FindName("Options")).Visibility=Visibility.Visible;
+ ((UIElement)w.FindName("FormPage")).Visibility=Visibility.Visible;
  var fields=(StackPanel)w.FindName("Fields");
  var mode=new RadioButton{Name="ModeTitle",Content="任务标题"};
  var mode2=new RadioButton{Name="ModeService",Content="程序内回传"};
@@ -107,12 +158,21 @@ class States {
  fields.Children.Clear();
  var rowButtons=new WrapPanel();
  fields.Children.Add(rowButtons);
- foreach(string title in new[]{"通过并回传","失败并回传","受阻并回传","3 秒","6 秒","10 秒","30 秒"})
+ foreach(string title in new[]{"通过并回传","失败并回传","受阻并回传","3 秒","6 秒","10 秒","30 秒",
+     "授权测试助手","结束授权","1 小时","2 小时","4 小时","8 小时","预览小助手","保存设置"})
  {
     var btn=new Button {Content=title,Name="Choice"+rowButtons.Children.Count};
     rowButtons.Children.Add(btn);w.UpdateLayout();Exercise(btn);
  }
- w.Close();Console.WriteLine("PASS "+count+" panel checks");return 0;
+ fields.Children.Clear();
+ var gates=new UniformGrid{Rows=1};fields.Children.Add(gates);
+ foreach(string title in new[]{"弹窗请求允许","倒计时提示","鼠标空闲时插入"}){
+    var b=new RadioButton{Name="Gate"+gates.Children.Count,Content=title};
+    gates.Children.Add(b);w.UpdateLayout();Exercise(b);
+    Check(b.IsChecked==true && gates.Children.OfType<RadioButton>().Count(x=>x.IsChecked==true)==1,"one mode "+title);
+ }
+ w.Close();PromptChecks();app.Shutdown();
+ Console.WriteLine("PASS "+count+" panel and prompt checks");return 0;
  }catch(Exception e){Console.WriteLine(e);return 1;}
  }
 }

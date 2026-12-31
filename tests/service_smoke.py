@@ -50,8 +50,14 @@ def control(cmd):
     return json.loads(sp.check_output([EXE,'--'+cmd],env=ENV,cwd=BASE,creationflags=HIDDEN,timeout=8))
 
 def test():
+    cold=sp.run([EXE,'--call','skydive_status'],input=b'{}\n',env=ENV,cwd=BASE,creationflags=HIDDEN,
+                capture_output=True,timeout=8,check=True)
+    started=json.loads(cold.stdout)
+    assert started['service']=='online' and not cold.stderr
     a,b,c=[Client(x) for x in ('agent-A','agent-B','agent-C')]
     pid=a.call('status')['pid']
+    assert pid==started['pid']
+    print('PASS: cold-start command returned both pipes while daemon stayed online')
     assert control('pause')['paused']
     assert b.call('status')['pid']==c.call('status')['pid']==pid
     keys=[]
@@ -80,6 +86,20 @@ def test():
     assert b.call('result',taskId=keys[1])['stage']=='failed'
     assert (BASE/'order.txt').read_text().splitlines()==keys
     print('PASS: 3 clients, FIFO, isolation, exact results, timeout, reconnect, deduplication')
+    assert a.call('status')['sendMode']=='Ask'
+    waiting=a.call('submit',task='wait-for-permission',requestId='gate')['taskId']
+    for _ in range(60):
+        v=a.call('task_status',taskId=waiting)
+        if v['stage']=='asking': break
+        time.sleep(.05)
+    assert v['status']=='waiting' and v['stage']=='asking' and not v['progress']['sendAttempted']
+    a.call('cancel',taskId=waiting)
+    assert a.call('wait',taskId=waiting,timeoutSeconds=3)['status']=='cancelled'
+    visible=a.call('submit',task='leave-visible',requestId='visible')['taskId']
+    assert a.call('wait',taskId=visible,timeoutSeconds=4)['result']['cleanup']=='idle_visible'
+    state=a.call('status')
+    assert state['skydive']=='ready' and not state['paused']
+    print('PASS: waiting before permission, cancel before submission, idle composer does not block next job')
     h=a.call('submit',task='hold',requestId='hold')['taskId']
     k=c.call('submit',task='waiting',requestId='cancel')['taskId']
     assert c.call('cancel',taskId=k)['status']=='cancelled'
@@ -94,7 +114,10 @@ def test():
     j=a.call('submit',task='lost',requestId='disconnect')
     q=b.call('submit',task='after restart',requestId='q')
     assert a.call('wait',taskId=j['taskId'],timeoutSeconds=5)['stage']=='interrupted'
-    assert control('status')['paused']
+    state=control('status')
+    assert state['paused'] and state['session']=='closed' and state['remainingSeconds']==0
+    assert state['skydive']=='unavailable'
+    assert '意外断开' in state['authorizationMessage'] and state['authorizationMessageAt']>=j['createdAt']
     control('exit')
     time.sleep(.8)
     assert b.call('status')['paused']

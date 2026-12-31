@@ -410,6 +410,35 @@ static class Tests
         using(var next=new ServiceReport(Guid.NewGuid().ToString("N")){Armed=true})
             Check(!next.Accept(r.runId,"passed","late"),"previous job cannot report");
     }
+    static void SendingModes()
+    {
+        var req=new Request{runId=Guid.NewGuid().ToString("N"),task="fixture",timeout=3,countdown=1,reconnect=1};
+        foreach(string mode in new[]{null,"Countdown","Idle","Ask"}){
+            req.sendMode=mode;req.idleSeconds=6;
+            SkydiveTest.Validate(req);
+        }
+        foreach(int seconds in new[]{0,601,-1}){
+            req.sendMode="Idle";req.idleSeconds=seconds;
+            bool invalid=false;
+            try{SkydiveTest.Validate(req);}catch(ArgumentException){invalid=true;}
+            Check(invalid,"reject invalid idle duration");
+        }
+        req.sendMode="Immediate";
+        bool unknown=false;
+        try{SkydiveTest.Validate(req);}catch(ArgumentException){unknown=true;}
+        Check(unknown,"reject unknown sending mode");
+        try{
+            SkydiveSession.ServiceCancelled=true;
+            req.sendMode="Idle";req.idleSeconds=600;
+            var result=new Result();
+            Check(!SkydiveTest.Permit(req,result) && result.phase=="user_idle" && !result.sendAttempted,"cancel idle wait");
+        }finally{SkydiveSession.ServiceCancelled=false;}
+        var completed=new Result{cleanup="idle_visible",status="passed",report="OK"};
+        SkydiveTest.Complete(completed,false,Stopwatch.StartNew());
+        Check(completed.detail==null,"idle floating composer is safe");
+        SkydiveTest.Complete(completed,true,Stopwatch.StartNew());
+        Check(completed.detail!=null,"visible composer did not quit");
+    }
     static void Reminder()
     {
         // Simulate a changed Windows input timestamp without generating any input.
@@ -503,6 +532,7 @@ static class Tests
             if(args.Length>1)previews=args[1];
             Store();
             Prompts();
+            SendingModes();
             Async();
             Log();
             if (args.Length > 0 && args[0]=="True")
@@ -518,6 +548,9 @@ static class Tests
                 ServiceChannel();
                 Reminder();
                 SessionLifetime();
+#if SERVICE
+                SkydiveSession.CheckSharedLifetime(Check);
+#endif
                 UI();
             }
             Console.WriteLine("PASS " + count + " checks");
@@ -526,3 +559,48 @@ static class Tests
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 }
+#if SERVICE
+// Exercise the service lifetime with a private ordinary worker. Do not call Grant or UAC.
+sealed partial class SkydiveSession
+{
+    internal static void CheckSharedLifetime(Action<bool,string> check)
+    {
+        var oldOutput=Console.Out;
+        var events=new StringWriter();
+        var before=Application.OpenForms.Count;
+        try
+        {
+            Console.SetOut(events);
+            daemon=Self;daemonBirth=SkydiveBridge.Birth(daemon);
+            foreach(bool expire in new[]{false,true})
+            {
+                revoke=ServiceCancelled=false;
+                shared=new SkydiveTest.Link();
+                shared.Open(false,5);
+                sharedExpiry=DateTime.UtcNow.AddMinutes(5);
+                int pid=shared.Pid;
+                StateChanged();
+                check(lastAuthorization=="authorized" && shared.IsAlive && Application.OpenForms.Count==before,"headless authorization");
+                activeId=Guid.NewGuid().ToString("N");
+                StateChanged();CheckLifetime();
+                check(lastAuthorization=="busy" && shared.Pid==pid,"shared helper running");
+                activeId=null;
+                StateChanged();CheckLifetime();
+                check(lastAuthorization=="authorized" && shared.Pid==pid && shared.IsAlive,"helper survives task");
+                if(expire) { sharedExpiry=DateTime.UtcNow.AddSeconds(-1);CheckLifetime(); }
+                else CommandReceived(new Command{cmd="end"});
+                check(lastAuthorization=="closed" && shared==null && !sharedExpiry.HasValue,"service revokes helper");
+                check(reasonText.Contains(expire?"到期":"已结束"),"reason retained");
+            }
+            check(events.ToString().Contains("expiryMs") && Application.OpenForms.Count==before,"no standalone service window");
+        }
+        finally
+        {
+            if(shared!=null)shared.Dispose();
+            shared=null;sharedExpiry=null;activeId=null;
+            ServiceCancelled=revoke=false;
+            Console.SetOut(oldOutput);
+        }
+    }
+}
+#endif

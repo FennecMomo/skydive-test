@@ -146,7 +146,18 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                 op = "open"
             }
             if l as u32 == WM_RBUTTONUP {
-                let paused = request("skydive_status").is_ok_and(|v| v["paused"] == true);
+                let status = request("skydive_status").unwrap_or_default();
+                let paused = status["paused"] == true;
+                let auth = match status["remainingSeconds"].as_u64().unwrap_or(0) {
+                    0 if status["session"] == "confirming" => "等待 Windows 确认".into(),
+                    0 => "测试授权".into(),
+                    s @ 1..60 => format!("管理授权 · 剩余 {s} 秒"),
+                    s => format!(
+                        "管理授权 · 剩余 {} 小时 {:02} 分",
+                        s / 3600,
+                        (s % 3600) / 60
+                    ),
+                };
                 let menu = CreatePopupMenu();
                 for (idx, label) in [
                     "打开管理窗口",
@@ -155,7 +166,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                     } else {
                         "暂停调度"
                     },
-                    "测试授权",
+                    &auth,
                     "退出服务",
                 ]
                 .iter()

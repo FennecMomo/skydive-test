@@ -21,6 +21,9 @@ sealed class Request
     public bool check { get; set; }
     public bool quit { get; set; }
     public int countdown { get; set; }
+    public string sendMode { get; set; }
+    public int idleSeconds { get; set; }
+    public uint inputStamp { get; set; }
     public int timeout { get; set; }
     public int retries { get; set; }
     public int continues { get; set; }
@@ -91,6 +94,7 @@ sealed class Result
     public int skydivePid, reconnectAttempts, sessionPid, helperPid;
     public int guideSteps;
     public string launchMethod;
+    public string sendMode;
     public string session = "closed", expires;
     public double elapsedSeconds;
     public void Note(string text)
@@ -152,6 +156,45 @@ static class SkydiveTest
             return false;
         }
     }
+    internal static bool Permit(Request req, Result result)
+    {
+        result.sendMode=req.sendMode??"Countdown";
+        if (result.sendMode=="Countdown")
+        {
+            result.Save("countdown");
+            return Warn(req.countdown,result);
+        }
+        if (result.sendMode=="Idle")
+        {
+            result.Save("user_idle");
+            var clock=Stopwatch.StartNew();
+            while (!SkydiveSession.AbortRequested && clock.Elapsed.TotalSeconds<req.idleSeconds+180)
+            {
+                uint stamp;
+                if (CountdownWindow.IsIdle(req.idleSeconds,out stamp)) {req.inputStamp=stamp;return true;}
+                Pump(160);
+            }
+            result.Note("空闲等待已取消或到期，未发送。");
+            return false;
+        }
+        if (result.sendMode!="Ask") throw new ArgumentException("无法识别投送方式，未发送。");
+        result.Save("asking");
+        var start=new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SkydivePrompt.exe"),
+            "--request "+Process.GetCurrentProcess().Id) { UseShellExecute=false };
+        using(var prompt=Process.Start(start))
+        {
+            var clock=Stopwatch.StartNew();
+            while(!prompt.HasExited && !SkydiveSession.AbortRequested && clock.Elapsed.TotalSeconds<125) Pump(60);
+            if (!prompt.HasExited)
+            {
+                prompt.CloseMainWindow();
+                if(!prompt.WaitForExit(1600)) prompt.Kill();
+            }
+            else if (prompt.ExitCode==10 && !SkydiveSession.AbortRequested) return true;
+        }
+        result.Note("本条任务未获得投送许可，未发送。");
+        return false;
+    }
     static bool Admin()
     {
         return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
@@ -175,6 +218,8 @@ static class SkydiveTest
             req.retries < 0 || req.retries > 5 || req.continues < 0 || req.continues > 5 ||
             req.reconnect < 1 || req.reconnect > 600 || req.timeout < 1 || req.timeout > 86400 ||
             req.countdown < 1 || req.countdown > 120 ||
+            (req.sendMode != null && req.sendMode != "Ask" && req.sendMode != "Countdown" && req.sendMode != "Idle") ||
+            (req.sendMode == "Idle" && (req.idleSeconds < 1 || req.idleSeconds > 600)) ||
             (!req.check && (String.IsNullOrWhiteSpace(req.task) || req.task.Length > 16000 || req.task.Contains("\0"))))
             throw new ArgumentException("无效的测试参数。");
     }
@@ -276,7 +321,8 @@ static class SkydiveTest
                 output.WriteLine(Json.Serialize(new Request { task = req.task, check = req.check, quit = req.quit,
                     timeout = req.timeout, cursorX = req.cursorX, cursorY = req.cursorY, replyMode = req.replyMode,
                     retries = req.retries, continues = req.continues, json = req.json, shortcut = req.shortcut, runId = req.runId,
-                    reconnect = req.reconnect, countdown = req.countdown }));
+                    reconnect = req.reconnect, countdown = req.countdown, inputStamp = req.inputStamp,
+                    idleSeconds = req.idleSeconds, sendMode = req.sendMode }));
                 Exchange(req, result, form, input, output);
             }
             catch
@@ -424,7 +470,9 @@ static class SkydiveTest
             }
             if (!message.IsCompleted)
             {
-                if ((finishing || !result.sendAttempted) && clock.Elapsed.TotalSeconds > (finishing || req.check ? 30 : req.reconnect + 30))
+                int limit=finishing || req.check ? 30 : req.reconnect + 40 +
+                    (result.phase=="focus_wait" ? Math.Max(2,req.idleSeconds) : 0);
+                if ((finishing || !result.sendAttempted) && clock.Elapsed.TotalSeconds > limit)
                     throw new TimeoutException("助手没有及时响应。请先核对 Skydive 当前状态，不要重复发送。");
                 continue;
             }
@@ -444,6 +492,7 @@ static class SkydiveTest
                 case "pid": result.skydivePid = Int32.Parse(value); break;
                 case "retry": result.reconnectAttempts++; break;
                 case "guide": result.guideSteps++; result.Save("navigating"); break;
+                case "focus_wait": result.Save("focus_wait"); clock.Restart(); break;
                 case "disconnected": if (!finishing) result.status = "disconnected"; result.Note(value); return;
                 case "ready": result.status = "ready"; result.Note(value); return;
                 case "setup": result.status = "setup_required"; result.Note(value); return;
@@ -468,7 +517,7 @@ static class SkydiveTest
                     result.submitMethod = value;
                     result.executionState = "unconfirmed";
                     result.sendAttempted = true;
-                    result.replyClock.Start();
+                    result.replyClock.Restart();
                     if (form != null) form.Armed = true;
                     result.cleanup = "unconfirmed";
                     result.Save("submitted");
@@ -585,8 +634,8 @@ static class SkydiveTest
             result.status = "error";
         }
         if (req.evidence.Requested && !req.evidence.Prepare(result)) return;
-        result.Save("countdown");
-        if (!Warn(req.countdown, result) || SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
+        if (!Permit(req,result) || SkydiveSession.AbortRequested) { result.status = "cancelled"; return; }
+        var before = result.sendMode=="Idle" ? req.inputStamp : CountdownWindow.LastInput();
         bool title = req.replyMode == "Title" || req.json ||
             (req.replyMode == "Auto" && TaskTicket.Capture(TaskTicket.Root, result) != null);
         bool integrated = !title && result.Progress != null;
@@ -605,11 +654,29 @@ static class SkydiveTest
                 }
             }
             result.Save("starting_skydive");
-            var before = CountdownWindow.LastInput();
             if (!EnsureWindow(req, result, form, SkydiveBridge.HasWindow, StartWindow, LaunchPackage)) return;
-            // A manual start may have taken minutes. Warn again before taking the desktop.
-            if ((result.phase == "waiting_launch" || before != CountdownWindow.LastInput()) &&
-                !Warn(req.countdown, result)) return;
+            // A delayed start or fresh input invalidates the previous quiet interval.
+            if (result.phase == "waiting_launch" || before != CountdownWindow.LastInput())
+            {
+                if (result.sendMode=="Countdown") {
+                    result.Save("countdown");
+                    if (!Warn(req.countdown,result)) return;
+                    before=CountdownWindow.LastInput();
+                }
+                else
+                {
+                    int quiet=result.sendMode=="Idle"?req.idleSeconds:2;
+                    result.Save("focus_wait");
+                    var stable=Stopwatch.StartNew();
+                    while (!CountdownWindow.IsIdle(quiet,out before))
+                    {
+                        if (SkydiveSession.AbortRequested || stable.Elapsed.TotalSeconds>quiet+60)
+                        { result.status="cancelled"; result.Note("等待空闲期间已取消或超时。"); return; }
+                        Pump(120);
+                    }
+                }
+            }
+            req.inputStamp=before;
             if (SkydiveSession.AbortRequested || form != null && !form.Visible)
             {
                 result.status = "cancelled";
@@ -692,10 +759,14 @@ static class SkydiveTest
     internal static void Complete(Result result, bool quit, Stopwatch watch)
     {
         result.elapsedSeconds = Math.Round(watch.Elapsed.TotalSeconds, 1);
-        if (result.report != null && result.cleanup != (quit ? "quit" : "hidden"))
+        if (result.report != null && !CleanupOk(result,quit))
             result.Note(quit ? "未确认 Skydive 进程按要求退出。" : "未确认浮窗已收起且后台仍在运行。");
         if (result.verification == "pending" && result.status == "passed") result.status = "unverified";
         if (result.phase != null || result.journal != null) result.Save("finished");
+    }
+    static bool CleanupOk(Result r,bool quit)
+    {
+        return quit ? r.cleanup=="quit" : r.cleanup=="hidden" || r.cleanup=="idle_visible";
     }
     [STAThread]
     internal static int Main(string[] args)
@@ -739,7 +810,7 @@ static class SkydiveTest
                     return 0;
                 }
                 Console.WriteLine(Json.Serialize(r));
-                return r.status == "passed" && r.cleanup == (entry.quit ? "quit" : "hidden") ? 0 : 1;
+                return r.status == "passed" && CleanupOk(r,entry.quit) ? 0 : 1;
             }
             if (request.quit) expectedCleanup = "quit";
             string asyncId = request.runId;
@@ -765,6 +836,6 @@ static class SkydiveTest
         Console.WriteLine(Json.Serialize(result));
         return result.status == "ready" || result.status == "not_running" || result.status == "hidden" ||
             result.status == "closed" || result.status == "waiting_confirmation" || result.status == "authorized" ||
-            (result.status == "passed" && result.cleanup == expectedCleanup) ? 0 : 1;
+            (result.status == "passed" && CleanupOk(result,expectedCleanup=="quit")) ? 0 : 1;
     }
 }

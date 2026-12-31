@@ -167,6 +167,16 @@ sealed class CountdownWindow : TestWindow
         if (!GetLastInputInfo(ref state)) throw new InvalidOperationException("无法确认桌面输入状态。");
         return state.time;
     }
+    internal static bool IsIdle(int seconds,out uint input)
+    {
+        input=LastInput();
+        uint ms=unchecked((uint)Environment.TickCount-input);
+        return seconds>=1 && seconds<=600 && ms>=(uint)seconds*1000 && ms<0x80000000 &&
+            GetAsyncKeyState(1)>=0 && GetAsyncKeyState(2)>=0 && GetAsyncKeyState(16)>=0 &&
+            GetAsyncKeyState(17)>=0 && GetAsyncKeyState(18)>=0 && GetAsyncKeyState(91)>=0 &&
+            GetAsyncKeyState(92)>=0 && GetForegroundWindow()!=IntPtr.Zero;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     internal CountdownWindow(int seconds) : base(530, 231, true)
     {
         this.seconds = seconds;
@@ -174,8 +184,8 @@ sealed class CountdownWindow : TestWindow
         TopMost = true;
         ShowInTaskbar = false;
         Header("Skydive");
-        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"即将使用鼠标和键盘",26,72,350,37,23,true);
-        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"移动鼠标或按键会重新倒计时。",27,113,360,28,15,false).ForeColor=Color.FromArgb(91,94,105);
+        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"即将发送测试指令",26,72,350,37,23,true);
+        Add(new Label {TextAlign=ContentAlignment.MiddleLeft},"请暂时不要切换窗口，操作键鼠将重新计时。",27,113,460,28,15,false).ForeColor=Color.FromArgb(91,94,105);
         counter=Add(new Label{TextAlign=ContentAlignment.MiddleRight},seconds+" 秒",358,70,143,65,34,true);
         counter.ForeColor=Accent;
         progress=Add(new Bar(),"",30,147,470,5,12,false);

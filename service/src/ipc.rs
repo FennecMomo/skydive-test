@@ -249,6 +249,20 @@ pub fn call(v: Value, auto: bool) -> Res<Value> {
         Ok(f) => f,
         Err(e) if !auto => return Err(e),
         Err(_) => {
+            // Redirecting the daemon to NUL doesn't stop Windows from also inheriting
+            // the original pipe handles. Otherwise the caller waits for EOF until
+            // the resident service exits, even after the one-shot client has exited.
+            for handle in [
+                std::io::stdin().as_raw_handle(),
+                std::io::stdout().as_raw_handle(),
+                std::io::stderr().as_raw_handle(),
+            ] {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
             child(&std::env::current_exe().map_err(err)?)
                 .arg("--background")
                 .stdin(std::process::Stdio::null())

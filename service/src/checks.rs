@@ -13,6 +13,52 @@ fn in_dir(test: impl FnOnce(&std::path::Path)) {
     std::fs::remove_file(path).unwrap()
 }
 #[test]
+fn sending_preferences_round_trip_and_upgrade() {
+    in_dir(|path| {
+        let q = Queue::load(path).unwrap();
+        assert_eq!(q.cfg.send_mode, "Ask");
+        drop(q);
+        let mut q = Queue::load(path).unwrap();
+        assert_eq!(q.cfg.send_mode, "Ask");
+        q.submit("a".into(), sample("gate")).unwrap();
+        for (mode, seconds) in [("Countdown", 1), ("Ask", 6), ("Idle", 600)] {
+            q.configure(|s| {
+                s.send_mode = mode.into();
+                s.idle_seconds = seconds;
+            })
+            .unwrap();
+            let cmd = q.next().unwrap().command(&q.cfg);
+            assert_eq!(cmd["request"]["sendMode"], mode);
+            assert_eq!(cmd["request"]["idleSeconds"], seconds);
+        }
+        assert!(q.configure(|c| c.idle_seconds = 0).is_err());
+        assert!(q.configure(|c| c.idle_seconds = 601).is_err());
+        assert!(q.configure(|c| c.send_mode = "Skip".into()).is_err());
+        drop(q);
+        let q = Queue::load(path).unwrap();
+        assert_eq!(q.cfg.send_mode, "Idle");
+        assert_eq!(q.cfg.idle_seconds, 600);
+    });
+    for saved in [true, false] {
+        in_dir(|path| {
+            let db = Store::open(path).unwrap();
+            if saved {
+                let mut old = json!(Settings::default());
+                old.as_object_mut().unwrap().remove("sendMode");
+                old.as_object_mut().unwrap().remove("idleSeconds");
+                old["countdown"] = json!(12);
+                db.write("settings", Some(&serde_json::to_vec(&old).unwrap()))
+                    .unwrap();
+            }
+            drop(db);
+            let q = Queue::load(path).unwrap();
+            assert_eq!(q.cfg.send_mode, "Countdown");
+            assert_eq!(q.cfg.countdown, if saved { 12 } else { 6 });
+            assert_eq!(q.cfg.idle_seconds, 6);
+        });
+    }
+}
+#[test]
 fn restart_does_not_resend() {
     in_dir(|path| {
         let mut q = Queue::load(path).unwrap();

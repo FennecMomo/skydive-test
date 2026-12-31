@@ -23,6 +23,10 @@ pub fn id() -> String {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default = "legacy_mode")]
+    pub send_mode: String,
+    #[serde(default = "idle_default")]
+    pub idle_seconds: u32,
     pub countdown: u32,
     pub timeout: u32,
     pub reconnect: u32,
@@ -33,9 +37,17 @@ pub struct Settings {
     pub reply_mode: String,
     pub paused: bool,
 }
+fn legacy_mode() -> String {
+    "Countdown".into()
+}
+fn idle_default() -> u32 {
+    6
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            send_mode: "Ask".into(),
+            idle_seconds: idle_default(),
             countdown: 6,
             timeout: 600,
             reconnect: 60,
@@ -51,7 +63,8 @@ impl Default for Settings {
 impl Settings {
     pub fn validate(&self) -> Res<()> {
         for (name, value, min, max) in [
-            ("鼠标占用提醒秒数", self.countdown, 1, 120),
+            ("投送倒计时秒数", self.countdown, 1, 120),
+            ("鼠标空闲秒数", self.idle_seconds, 1, 600),
             ("任务超时", self.timeout, 1, 86400),
             ("重连等待", self.reconnect, 1, 600),
             ("连接重试上限", self.retries, 0, 5),
@@ -62,6 +75,9 @@ impl Settings {
             if !(min..=max).contains(&value) {
                 return Err(format!("{name}需设置为 {min} 至 {max} 之间的整数。"));
             }
+        }
+        if !matches!(self.send_mode.as_str(), "Ask" | "Countdown" | "Idle") {
+            return Err("请选择有效的投送方式。".into());
         }
         if !matches!(
             self.reply_mode.as_str(),
@@ -284,7 +300,12 @@ impl Job {
             evidence["boundHandle"] = json!(t.hwnd);
             evidence["boundBirth"] = json!(t.birth);
         }
-        json!({"cmd":"run","id":self.id,"request":{"task":i.task,"evidence":evidence,"timeout":i.timeout_seconds.unwrap_or(cfg.timeout),"retries":cfg.retries,"continues":cfg.continues,"reconnect":cfg.reconnect,"countdown":cfg.countdown,"replyMode":mode,"json":i.format=="Json"}})
+        json!({"cmd":"run","id":self.id,"request":{
+            "task":i.task,"evidence":evidence,"timeout":i.timeout_seconds.unwrap_or(cfg.timeout),
+            "retries":cfg.retries,"continues":cfg.continues,"reconnect":cfg.reconnect,
+            "sendMode":cfg.send_mode,"idleSeconds":cfg.idle_seconds,"countdown":cfg.countdown,
+            "replyMode":mode,"json":i.format=="Json"
+        }})
     }
 }
 pub struct Queue {
@@ -295,17 +316,30 @@ pub struct Queue {
 }
 impl Queue {
     pub fn load(path: &Path) -> Res<Self> {
+        // Earlier releases only wrote a settings row after an explicit change.
+        let existing = path.metadata().is_ok_and(|meta| meta.len() > 0);
         let db = Store::open(path)?;
         let mut jobs: Vec<Job> = vec![];
-        let mut cfg = Settings::default();
+        let mut settings = None;
         for data in db.read()? {
             let item: Value = serde_json::from_slice(&data).map_err(err)?;
             if item.get("id").is_some() {
                 jobs.push(serde_json::from_value(item).map_err(err)?)
             } else {
-                cfg = serde_json::from_value(item).map_err(err)?
+                settings = Some(serde_json::from_value(item).map_err(err)?)
             }
         }
+        let cfg: Settings = match settings {
+            Some(cfg) => cfg,
+            None => {
+                let mut cfg = Settings::default();
+                if existing {
+                    cfg.send_mode = legacy_mode();
+                }
+                db.write("settings", Some(&serde_json::to_vec(&cfg).map_err(err)?))?;
+                cfg
+            }
+        };
         cfg.validate()?;
         let mut q = Self {
             db,

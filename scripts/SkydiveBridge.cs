@@ -29,7 +29,6 @@ sealed class SkydiveBridge
         internal IntPtr active, focus, capture, menu, moveSize, caret;
         internal int left, top, right, bottom;
     }
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, KeyInput[] input, int size);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
@@ -147,7 +146,9 @@ sealed class SkydiveBridge
         catch (System.ComponentModel.Win32Exception ex) { if (ex.NativeErrorCode != 5) throw; }
         catch (COMException ex) { if (ex.ErrorCode != unchecked((int)0x80070005)) throw; }
         result.status = "needs_authorization";
-        result.Note("已找到浮窗，普通权限暂时看不到操作控件。可用 -OpenSession 打开授权窗口。");
+        result.Note(result.Progress==null
+            ? "已找到浮窗，普通权限暂时看不到操作控件。可用 -OpenSession 打开授权窗口。"
+            : "普通权限无法读取浮窗，请在 Skydive Service 的测试授权页确认。");
     }
 
     int pid;
@@ -386,6 +387,8 @@ sealed class SkydiveBridge
         if (start.Rest != null) Click(start.Rest);
         else if (start.Edit != null && !Focused(start)) start.Edit.SetFocus();
         var state = WaitFor(s => Focused(s) || (s.Busy && !IsOwnDraft(s)), 2200);
+        if (!Focused(state) && !state.Busy && state.HasComposer && state.Host == start.Host)
+            throw new FocusChangedException();
         if (!Focused(state) || (previous.Length != 0 && state.Host != start.Host) ||
             (state.Busy && (previous.Length == 0 || !IsOwnDraft(state))))
             throw new InvalidOperationException("输入框未取得焦点或含有草稿，未继续操作。");
@@ -411,7 +414,7 @@ sealed class SkydiveBridge
         uint stamp = CountdownWindow.LastInput();
         Thread.Sleep(130);
         if (!Focused(editor) || pointer != System.Windows.Forms.Cursor.Position || CountdownWindow.LastInput() != stamp)
-            throw new InvalidOperationException("输入框打开后焦点或键鼠状态改变，未继续操作。");
+            throw new FocusChangedException();
         return stamp;
     }
     IntPtr FocusHandle(Frame state)
@@ -425,8 +428,14 @@ sealed class SkydiveBridge
             GetAncestor(info.focus, 2) != state.Host) return IntPtr.Zero;
         return info.focus;
     }
-    bool Dispatch(Frame state, string prompt, Task<string> response)
+    sealed class FocusChangedException : InvalidOperationException
     {
+        internal FocusChangedException() : base("投送前输入或焦点改变，未发送任务。") {}
+    }
+    bool Dispatch(Frame state, string prompt, Task<string> response, uint expectedStamp, out bool retrySafe)
+    {
+        retrySafe = true;
+        if (CountdownWindow.LastInput()!=expectedStamp) throw new FocusChangedException();
         string previous = IsOwnDraft(state) ? TimedOut.Text : "";
         if ((state.Busy && previous.Length == 0) || !state.HasComposer) throw new InvalidOperationException("提交前窗口状态已变，未发送。");
         var pointer = System.Windows.Forms.Cursor.Position;
@@ -446,6 +455,7 @@ sealed class SkydiveBridge
         bool attempted = false;
         try
         {
+            retrySafe = false;
             field.SetValue(prompt);
             Thread.Sleep(200);
             var ready = Read();
@@ -453,7 +463,9 @@ sealed class SkydiveBridge
             bool target = background
                 ? button != null && buttonId.SequenceEqual(ready.Submit.GetRuntimeId()) && GetForegroundWindow() == foreground
                 : Focused(ready);
-            if (!target || !Alive() || ready.Edit == null || ready.Host != editor.Host || Owner(ready.Host) != pid ||
+            if (!target || CountdownWindow.LastInput()!=stamp || pointer!=System.Windows.Forms.Cursor.Position)
+                throw new FocusChangedException();
+            if (!Alive() || ready.Edit == null || ready.Host != editor.Host || Owner(ready.Host) != pid ||
                 ready.Working || ready.Notice != null || ready.ActionButton != null || ready.Ambiguous || ready.Menu || ready.Setup || !ready.Edit.Current.IsEnabled ||
                 !editorId.SequenceEqual(ready.Edit.GetRuntimeId()) || Value(ready.Edit).Current.Value != prompt ||
                 (ready.Submit != null && (ready.SubmitHost != ready.Host || !ready.Submit.Current.IsEnabled)) ||
@@ -462,7 +474,7 @@ sealed class SkydiveBridge
             if (response.IsCompleted) return false;
             IntPtr focus = button == null ? FocusHandle(ready) : IntPtr.Zero;
             if (CountdownWindow.LastInput() != stamp || new[] { 1, 2, 16, 17, 18, 91, 92 }.Any(k => GetAsyncKeyState(k) < 0))
-                throw new InvalidOperationException("检测到键鼠输入，未发送。");
+                throw new FocusChangedException();
             Send("attempt " + (button != null ? background ? "invoke_background" : "invoke" :
                 focus != IntPtr.Zero ? "post_message" : "enter"));
             attempted = true;
@@ -485,41 +497,26 @@ sealed class SkydiveBridge
             {
                 var current = Read();
                 if (current.Host == editor.Host && current.Edit != null && !current.Working && !current.Ambiguous &&
+                    current.Notice == null && current.ActionButton == null &&
                     !current.Menu && !current.Setup && editorId.SequenceEqual(current.Edit.GetRuntimeId()) && Value(current.Edit).Current.Value == prompt)
+                {
                     Value(current.Edit).SetValue(previous);
+                    retrySafe = Value(current.Edit).Current.Value == previous;
+                }
             }
         }
     }
     string HideComposer(Frame state)
     {
-        // Skydive exposes its close button on hover only. Confirm the hit, then use UIA Invoke.
-        // No mouse button or keyboard event is sent to an arbitrary screen coordinate.
-        var bounds = (state.Edit ?? state.Rest).Current.BoundingRectangle;
-        if (bounds.IsEmpty) return "unconfirmed";
-        var point = new System.Drawing.Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
-        var original = System.Windows.Forms.Cursor.Position;
-        if (Owner(WindowFromPoint(point)) != pid || GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0)
+        // Some builds expose Close only on hover. Do not move the user's cursor to reveal it.
+        var current=Read();
+        if (current.Busy || current.Host!=state.Host || !current.HasComposer) return "preserved";
+        if (current.Hide==null || !current.Hide.Current.IsEnabled)
         {
-            Send("note 浮窗被遮挡或鼠标按键仍处于按下状态，未收起。");
-            return "preserved";
+            Send("note 浮窗已空闲，关闭按钮未显示，已保留浮窗。");
+            return "idle_visible";
         }
-        try
-        {
-            if (state.Hide == null) System.Windows.Forms.Cursor.Position = point;
-            var hover = WaitFor(f => f.Hide != null || f.Busy, 1600);
-            if (hover.Host != state.Host || hover.Busy || hover.Hide == null ||
-                (state.Hide == null && System.Windows.Forms.Cursor.Position != point))
-            {
-                Send("note 未能安全识别收起按钮或窗口状态已改变。");
-                return "preserved";
-            }
-            Click(hover.Hide);
-        }
-        finally
-        {
-            if (System.Windows.Forms.Cursor.Position == point && original != point)
-                System.Windows.Forms.Cursor.Position = original;
-        }
+        Click(current.Hide);
         var wait = Stopwatch.StartNew();
         while (Alive() && Hosts(pid).Count != 0 && wait.ElapsedMilliseconds < 3500) Thread.Sleep(100);
         if (!Alive()) return "quit";
@@ -739,10 +736,38 @@ sealed class SkydiveBridge
             Send("plan");
             if (response.GetAwaiter().GetResult() != "go") { Send("end untouched"); return; }
             response = input.ReadLineAsync();
-            if (System.Windows.Forms.Cursor.Position != new System.Drawing.Point(request.cursorX, request.cursorY))
-                throw new InvalidOperationException("倒计时结束后鼠标位置发生变化，未发送任务。");
+            var pointer = new System.Drawing.Point(request.cursorX, request.cursorY);
+            uint stamp = request.inputStamp;
+            bool changed = System.Windows.Forms.Cursor.Position!=pointer || CountdownWindow.LastInput()!=stamp;
             string prompt = SkydiveTest.Prompt(request,code);
-            if (!Dispatch(Read(), prompt, response)) { Send("end untouched"); return; }
+            var wait=Stopwatch.StartNew();
+            for(int trial=0;;trial++)
+            {
+                if(changed)
+                {
+                    Send("focus_wait");
+                    int quiet = request.sendMode=="Idle" ? request.idleSeconds : 2;
+                    while(!CountdownWindow.IsIdle(quiet,out stamp))
+                    {
+                        if(response.IsCompleted){Send("end untouched");return;}
+                        if(wait.Elapsed.TotalSeconds>quiet+30)throw new InvalidOperationException("用户仍在操作，未发送任务。");
+                        Thread.Sleep(100);
+                    }
+                }
+                if(response.IsCompleted){Send("end untouched");return;}
+                bool retrySafe = false;
+                try
+                {
+                    if(!Dispatch(Read(),prompt,response,stamp,out retrySafe)){Send("end untouched");return;}
+                    break;
+                }
+                catch (FocusChangedException)
+                {
+                    // Do not risk replaying text that was submitted or changed by the user.
+                    if (!retrySafe || trial>=1 || !Alive() || Read().Busy) throw;
+                    changed=true;
+                }
+            }
             Submitted = new Submission(pid, birth, code, prompt);
             Observe(request, response);
         }

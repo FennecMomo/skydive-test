@@ -26,6 +26,10 @@ struct Runtime {
     session: String,
     probe: String,
     expires: Value,
+    expiry_ms: u64,
+    auth_message: String,
+    auth_message_at: Option<u64>,
+    open_authorization: bool,
     needs_auth: bool,
     waiters: Vec<Waiter>,
     exit: bool,
@@ -44,6 +48,10 @@ impl Runtime {
             session: "closed".into(),
             probe: "unknown".into(),
             expires: Value::Null,
+            expiry_ms: 0,
+            auth_message: String::new(),
+            auth_message_at: None,
+            open_authorization: false,
             needs_auth: false,
             waiters: vec![],
             exit: false,
@@ -60,7 +68,8 @@ impl Runtime {
         self.engine.as_mut().unwrap().write(v)
     }
     fn auth(&mut self) -> Res<()> {
-        self.engine(json!({"cmd":"authorize","minutes":self.q.cfg.minutes}))
+        self.open_authorization = true;
+        self.open()
     }
     fn open(&mut self) -> Res<()> {
         if let Some(p) = &mut self.panel
@@ -81,6 +90,9 @@ impl Runtime {
     fn summary(&self) -> Value {
         json!({"service":"online","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"paused":self.q.cfg.paused,"fault":self.q.fault,
  "session":self.session,"authorizationRequired":self.needs_auth,"expires":self.expires,"skydive":self.probe,
+ "remainingSeconds":self.expiry_ms.saturating_sub(now())/1000,"authorizationMessage":self.auth_message,
+ "authorizationMessageAt":self.auth_message_at,
+ "sendMode":self.q.cfg.send_mode,
  "waiting":self.q.jobs.iter().filter(|j|j.pending()).count(),"running":self.q.active().is_some(),"enginePid":self.engine.as_ref().map(|e|e.pid())})
     }
     fn panel(&self) -> Value {
@@ -166,7 +178,10 @@ impl Runtime {
         }
         let response = match op {
             "skydive_status" => {
-                if args["refresh"] == true && self.q.active().is_none() {
+                if args["refresh"] == true
+                    && self.q.active().is_none()
+                    && self.session != "confirming"
+                {
                     if self.probes.is_empty() {
                         self.engine(json!({"cmd":"probe"}))?;
                         self.probe_until = Some(Instant::now() + Duration::from_secs(5));
@@ -214,7 +229,27 @@ impl Runtime {
                 self.open()?;
                 self.summary()
             }
-            "snapshot" if panel => self.panel(),
+            "snapshot" if panel => {
+                let mut v = self.panel();
+                v["openAuthorization"] = json!(std::mem::take(&mut self.open_authorization));
+                v
+            }
+            "grant" if panel => {
+                if self.q.active().is_some()
+                    || matches!(self.session.as_str(), "confirming" | "authorized" | "busy")
+                {
+                    return Err("请等当前操作结束后再授权。".into());
+                }
+                let minutes = args["minutes"]
+                    .as_u64()
+                    .filter(|m| (5..=480).contains(m))
+                    .ok_or("授权时长应为 5–480 分钟")?;
+                self.engine(json!({"cmd":"grant","minutes":minutes,"panelPid":pid}))?;
+                self.session = "confirming".into();
+                self.auth_message.clear();
+                self.auth_message_at = None;
+                self.panel()
+            }
             "create" if panel => {
                 if self.q.fault.is_some() {
                     return Err("服务异常，请先检查队列".into());
@@ -344,7 +379,12 @@ impl Runtime {
         }
     }
     fn schedule(&mut self) -> Res<()> {
-        if self.q.active().is_some() || self.q.cfg.paused || self.q.fault.is_some() || self.exit {
+        if self.q.active().is_some()
+            || self.q.cfg.paused
+            || self.q.fault.is_some()
+            || self.exit
+            || self.session == "confirming"
+        {
             return Ok(());
         }
         while let Some(j) = self.q.next() {
@@ -394,6 +434,9 @@ impl Runtime {
         if let Some(v) = message["session"].as_str() {
             self.session = v.into();
             self.expires = message["expires"].clone();
+            self.expiry_ms = message["expiryMs"].as_u64().unwrap_or(0);
+            self.auth_message = message["reason"].as_str().unwrap_or("").to_owned();
+            self.auth_message_at = (!self.auth_message.is_empty()).then(now);
             if v == "authorized" {
                 self.needs_auth = false
             }
@@ -439,6 +482,9 @@ impl Runtime {
             let status = if matches!(
                 stage,
                 "countdown"
+                    | "asking"
+                    | "user_idle"
+                    | "focus_wait"
                     | "waiting_reconnect"
                     | "waiting_launch"
                     | "recovering"
@@ -458,6 +504,7 @@ impl Runtime {
             let code = r["status"].as_str().unwrap_or("error");
             self.probe = match (code, r["cleanup"].as_str()) {
                 (_, Some("hidden")) => "hidden",
+                (_, Some("idle_visible")) => "ready",
                 (_, Some("quit")) => "not_running",
                 (
                     "needs_authorization"
@@ -490,7 +537,10 @@ impl Runtime {
                     _ => "error",
                 };
                 let unsafe_next = r["sendAttempted"] == true
-                    && !matches!(r["cleanup"].as_str(), Some("hidden" | "quit" | "stopped"));
+                    && !matches!(
+                        r["cleanup"].as_str(),
+                        Some("hidden" | "quit" | "stopped" | "idle_visible")
+                    );
                 if unsafe_next
                     || matches!(
                         code,
@@ -553,11 +603,18 @@ pub fn run(mut q: Queue, tx: Tx, rx: Receiver<Event>) -> Res<()> {
             }
             Ok(Event::Lost(pid)) if s.engine.as_ref().is_some_and(|e| e.pid() == pid) => {
                 s.engine = None;
-                if !s.probes.is_empty() {
-                    s.finish_probe("unavailable");
+                let interrupted = s.q.active().is_some();
+                // An ordinary idle exit after revoke must preserve the original explanation.
+                if matches!(s.session.as_str(), "authorized" | "busy" | "confirming") {
+                    s.auth_message = format!("桌面执行器（进程 {pid}）意外断开，授权已失效。");
+                    s.auth_message_at = Some(now());
                 }
                 s.session = "closed".into();
                 s.expires = Value::Null;
+                s.expiry_ms = 0;
+                if interrupted || !s.probes.is_empty() {
+                    s.finish_probe("unavailable");
+                }
                 if let Err(e) = s.interrupt("执行助手已断开，请核对原任务。") {
                     s.q.fault = Some(e)
                 }

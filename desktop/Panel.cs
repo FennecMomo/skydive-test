@@ -105,7 +105,8 @@ sealed class Dashboard
         return t.ToString(full?"MM-dd HH:mm:ss":t.Date==DateTime.Today?"HH:mm:ss":"MM-dd HH:mm");
     }
     static readonly Dictionary<string,string> States = new Dictionary<string,string>{
-        {"queued","排队中"},{"authorization","等待授权"},{"starting","准备中"},{"countdown","空闲提醒"},
+        {"queued","排队中"},{"authorization","等待授权"},{"starting","准备中"},{"countdown","倒计时"},
+        {"asking","等待允许"},{"focus_wait","等待焦点"},{"user_idle","等待空闲"},{"idle_visible","浮窗空闲"},
         {"starting_skydive","启动中"},{"waiting_launch","等待启动"},{"submitted","已投送"},{"dispatching","投送中"},
         {"waiting","等待回传"},{"observing","等待回传"},{"operating","执行中"},{"waiting_reconnect","等待重连"},{"recovering","恢复中"},
         {"notice","等待处理"},{"finishing","收尾中"},{"verifying","核验中"},{"passed","通过"},{"failed","失败"},
@@ -205,7 +206,7 @@ sealed class Dashboard
         B("Inspect").Click+=delegate{details=!details;UpdateDetails();};
         B("Refresh").Click+=delegate{Refresh(true);};
         B("Pause").Click+=delegate{if(snapshot!=null)Action(Flag(snapshot,"paused")?"resume":"pause",null);};
-        B("Authority").Click+=delegate{Action("authorize",null);};
+        B("Authority").Click+=delegate{Navigate("Authority");};
         B("Copy").Click+=delegate{try{Clipboard.SetText(Get<TextBox>("Report").Text);}catch(Exception e){Alert(e.Message);}};
         foreach(string n in new[]{"Up","Down","Cancel"}){
             string op=n.ToLowerInvariant();
@@ -243,6 +244,7 @@ sealed class Dashboard
             var s=await PanelApp.Request("snapshot");
             if(disposed)return;
             snapshot=s;
+            if(Flag(s,"openAuthorization")) {Navigate("Authority");return;}
             if(probe)Alert("");
             if(S(s,"fault")!="")Alert(S(s,"fault"));
             reportTarget=S(s,"reportTask");
@@ -270,18 +272,18 @@ sealed class Dashboard
         string auth=S(snapshot,"session"), probe=State(S(snapshot,"skydive"));
         B("Pause").Tag=paused?"\uE768":"\uE769";B("Pause").Content=paused?"恢复调度":"暂停调度";
         B("Authority").Content=auth=="authorized"||auth=="busy"?"管理授权":auth=="waiting_confirmation"?"确认授权":"测试授权";
-        B("Authority").IsEnabled=auth!="busy";
         Get<System.Windows.Shapes.Ellipse>("Light").Fill=Color(paused?"#C17B3B":"#338867");
         string expires=S(snapshot,"expires");DateTime expiry;
         string authText=auth=="busy"?"助手运行中":State(auth);
         if (auth=="authorized" && DateTime.TryParse(expires,out expiry))authText+=" 至 "+expiry.ToString("HH:mm");
         Label("State",(paused?"调度已暂停":"服务在线")+"    ·    Skydive "+probe+"    ·    "+authText);
-        Label("Location",page=="Reply"?"任务回传":page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
+        Label("Location",page=="Authority"?"测试授权":page=="Reply"?"任务回传":page=="Settings"?"设置":page=="New"?"新建任务":page=="Queue"?"任务队列":"执行历史");
         Show("Chevron",Browsing);Show("CurrentProject",Browsing);Show("Tools",Browsing);
-        Show("Workspace",Browsing);Show("Options",!Browsing);
+        Show("Workspace",Browsing);Show("FormPage",!Browsing);
         search.IsEnabled=Browsing;
         Label("CurrentProject",project==""?"全部项目":project);
-        foreach(var name in new[]{"Queue","History","Settings","Reply"})Highlight(B(name),page==name);
+        foreach(var name in new[]{"Queue","History","Settings","Reply","Authority"})Highlight(B(name),page==name);
+        if(page=="Authority")UpdateAuthority();
         Highlight(B("All"),project=="");
         var jobs=((System.Collections.IEnumerable)snapshot["jobs"]).Cast<Obj>().Select(j=>new Row{Job=j}).ToList();
         var projects=jobs.Select(j=>j.Project).Distinct().ToArray();
@@ -437,6 +439,78 @@ sealed class Dashboard
         }
         body.Loaded+=delegate{body.Focus();body.CaretIndex=body.Text.Length;};
     }
+    TextBlock authState,authExpiry,authRemaining,authMessage;
+    FrameworkElement durationRow;
+    TextBox grantMinutes;
+    Button grant,revoke;
+    void UpdateAuthority()
+    {
+        var state=S(snapshot,"session");
+        bool valid=state=="authorized" || state=="busy" && S(snapshot,"expires")!="";
+        bool pending=state=="confirming";
+        authState.Text=valid?"已授权":pending?"等待 Windows 确认":"尚未授权";
+        authState.Foreground=Color(valid?"#197951":"#9C4825");
+        DateTime when;
+        authExpiry.Text=valid && DateTime.TryParse(S(snapshot,"expires"),out when)?"到期时间  "+when.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"):"";
+        authRemaining.Text=valid?TimeSpan.FromSeconds(N(snapshot,"remainingSeconds")).ToString(@"hh\:mm\:ss"):"";
+        string message=S(snapshot,"authorizationMessage");
+        authMessage.Text=message!="" && N(snapshot,"authorizationMessageAt")>0
+            ? Local(snapshot,"authorizationMessageAt",true)+"  "+message : message;
+        durationRow.Visibility=grant.Visibility=valid?Visibility.Collapsed:Visibility.Visible;
+        revoke.Visibility=valid?Visibility.Visible:Visibility.Collapsed;
+        grant.IsEnabled=durationRow.IsEnabled=!pending&&!Flag(snapshot,"running");
+        revoke.IsEnabled=!Flag(snapshot,"running");
+    }
+    void BuildAuthority(WrapPanel actions,Obj cfg)
+    {
+        var summary=new StackPanel();
+        authState=new TextBlock{FontSize=22,FontWeight=FontWeights.SemiBold};
+        authRemaining=new TextBlock{FontFamily=new FontFamily("Consolas"),FontSize=30,HorizontalAlignment=HorizontalAlignment.Right};
+        var top=new DockPanel();
+        DockPanel.SetDock(authRemaining,Dock.Right);
+        top.Children.Add(authRemaining);top.Children.Add(authState);
+        authExpiry=new TextBlock{Margin=new Thickness(0,8,0,0)};
+        summary.Children.Add(top);summary.Children.Add(authExpiry);
+        fields.Children.Add(new Border{Padding=new Thickness(22),Margin=new Thickness(0,12,0,18),Background=StyleBrush("White"),CornerRadius=new CornerRadius(12),Child=summary});
+        Heading("授权范围");
+        fields.Children.Add(new TextBlock{Text="当前 Windows 用户的多个 Agent 可共用助手。它只负责操作官方 Skydive 浮窗。关闭管理窗口不影响授权，锁屏、注销、到期或退出服务时结束。",
+            TextWrapping=TextWrapping.Wrap,LineHeight=24,Margin=new Thickness(0,0,0,16)});
+        grantMinutes=new TextBox{Name="GrantMinutes",Text=S(cfg,"minutes"),MaxLength=3};
+        var line=new DockPanel();
+        foreach(int item in new[]{8,4,2,1})
+        {
+            int n=item;
+            var b=Command("Hours"+n,n+" 小时",false,delegate{grantMinutes.Text=(n*60).ToString();});
+            b.Padding=new Thickness(10,0,10,0);b.Margin=new Thickness(6,0,0,0);
+            DockPanel.SetDock(b,Dock.Right);line.Children.Add(b);
+        }
+        AutomationProperties.SetName(grantMinutes,"本次授权分钟数");
+        line.Children.Add(grantMinutes);Field("本次授权时长（分钟）",line);
+        durationRow=fields.Children[fields.Children.Count-1] as FrameworkElement;
+        authMessage=new TextBlock{TextWrapping=TextWrapping.Wrap,Foreground=Color("#984321"),Margin=new Thickness(0,8,0,0)};
+        fields.Children.Add(authMessage);
+        grant=Command("Grant","授权测试助手",true,async delegate{
+            int minutes;
+            if(!Int32.TryParse(grantMinutes.Text,out minutes)||minutes<5||minutes>480){Alert("授权时长应为 5 至 480 分钟。");return;}
+            if(!Window.IsActive){Alert("请在前台窗口点击授权。");return;}
+            grant.IsEnabled=false;
+            try {snapshot=await PanelApp.Request("grant",new{minutes=minutes});Alert("");Render();}
+            catch(Exception e){Alert(e.Message);grant.IsEnabled=true;}
+        });
+        revoke=Command("EndAuth","结束授权",false,delegate{if(Confirm("确认结束共享测试授权？"))Action("end_session",null);});
+        actions.Children.Add(grant);actions.Children.Add(revoke);
+        actions.Children.Add(Command("Back","返回队列",false,delegate{Navigate("Queue");}));
+        UpdateAuthority();
+    }
+    Process preview;
+    void Preview()
+    {
+        if(preview!=null && !preview.HasExited)return;
+        try{
+            preview=Process.Start(new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SkydivePrompt.exe"),"--preview"){
+                UseShellExecute=false});
+        }catch(Exception ex){Alert(ex.Message);}
+    }
     FrameworkElement DurationField(TextBox value)
     {
         var line=new DockPanel();
@@ -448,7 +522,7 @@ sealed class Dashboard
             DockPanel.SetDock(preset,Dock.Right);
             line.Children.Add(preset);
         }
-        AutomationProperties.SetName(value,"鼠标占用提醒秒数");
+        AutomationProperties.SetName(value,"投送倒计时秒数");
         value.ToolTip="1–120 秒，检测到键鼠输入后重新倒计时";
         line.Children.Add(value);
         return line;
@@ -458,9 +532,10 @@ sealed class Dashboard
         Get<ScrollViewer>("Options").ScrollToTop();
         fields=Get<StackPanel>("Fields");fields.Children.Clear();
         Obj cfg=Data(snapshot,"settings");
-        var actions=new WrapPanel{Margin=new Thickness(0,20,0,10)};
+        var actions=new WrapPanel();
         var mode=Mode(S(cfg,"replyMode"));
-        if(page=="Reply")BuildReply(actions);
+        if(page=="Authority")BuildAuthority(actions,cfg);
+        else if(page=="Reply")BuildReply(actions);
         else if(page=="New")
         {
             Heading("桌面测试");
@@ -469,7 +544,7 @@ sealed class Dashboard
             var task=new TextBox{Name="TaskInput",TextWrapping=TextWrapping.Wrap,AcceptsReturn=true,Height=152,MaxLength=14500,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalContentAlignment=VerticalAlignment.Top};
             Field("项目（可选）",name);Field("目标窗口标题（可选）",title);
             Field("任务与预期结果",task);Field("回传方式",mode);
-            fields.Children.Add(new TextBlock{Text="开始前会倒计时提醒。Skydive 将共享当前桌面并使用鼠标键盘。",TextWrapping=TextWrapping.Wrap,
+            fields.Children.Add(new TextBlock{Text="服务将按设置的投送方式发送指令。Skydive 会共享当前桌面并操作软件。",TextWrapping=TextWrapping.Wrap,
                 Foreground=Color("#864B29"),Margin=new Thickness(0,12,0,0)});
             var requestId=Guid.NewGuid().ToString("N");
             Button submit=null;
@@ -486,12 +561,33 @@ sealed class Dashboard
         }
         else
         {
-            Heading("任务调度");
+            Heading("指令投送");
+            var modes=new System.Windows.Controls.Primitives.UniformGrid{Rows=1};
+            foreach(var k in new[]{"Ask","Countdown","Idle"}){
+                var radio=new RadioButton{Name="Gate"+k,Tag=k,Content=k=="Ask"?"弹窗请求允许":k=="Countdown"?"倒计时提示":"鼠标空闲时插入",IsChecked=S(cfg,"sendMode")==k};
+                modes.Children.Add(radio);
+            }
+            Field("投送方式",modes);
             var boxes=new Dictionary<string,TextBox>();
             Action<string,string> add=delegate(string k,string label){var t=new TextBox{Name=k,Text=S(cfg,k),MaxLength=5};boxes[k]=t;Field(label,t);};
             var duration=new TextBox{Name="countdown",Text=S(cfg,"countdown"),MaxLength=3};
             boxes["countdown"]=duration;
-            Field("鼠标占用提醒（秒）",DurationField(duration));
+            Field("投送倒计时（秒）",DurationField(duration));
+            var countdownRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
+            add("idleSeconds","连续空闲时间（秒）");
+            var idleRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
+            var previewButton=Command("Preview","预览小助手",false,Preview);
+            previewButton.HorizontalAlignment=HorizontalAlignment.Left;
+            Field("只预览，不发送任务",previewButton);
+            var previewRow=(FrameworkElement)fields.Children[fields.Children.Count-1];
+            Action sync=delegate{
+                string v=ModeValue(modes);
+                countdownRow.Visibility=v=="Countdown"?Visibility.Visible:Visibility.Collapsed;
+                idleRow.Visibility=v=="Idle"?Visibility.Visible:Visibility.Collapsed;
+                previewRow.Visibility=v=="Ask"?Visibility.Visible:Visibility.Collapsed;
+            };
+            foreach(RadioButton b in modes.Children)b.Checked+=delegate{sync();};
+            sync();
             add("timeout","任务超时（秒）");add("reconnect","重连等待（秒）");
             add("retries","连接重试上限");add("continues","额度提醒继续上限");
             Field("默认回传方式",mode);
@@ -507,7 +603,7 @@ sealed class Dashboard
                     if(!Int32.TryParse(item.Value.Text,out n)||n<0){Alert("请填写非负整数。");item.Value.Focus();return;}
                     values[item.Key]=n;
                 }
-                values["replyMode"]=ModeValue(mode);values["paused"]=Flag(snapshot,"paused");
+                values["sendMode"]=ModeValue(modes);values["replyMode"]=ModeValue(mode);values["paused"]=Flag(snapshot,"paused");
                 save.IsEnabled=false;
                 try{
                     await PanelApp.Request("settings",new{settings=values,autoStart=startup.IsChecked==true});
@@ -516,9 +612,8 @@ sealed class Dashboard
                 finally{save.IsEnabled=true;}
             });
             actions.Children.Add(save);actions.Children.Add(Command("Back","返回",false,delegate{Navigate("Queue");}));
-            actions.Children.Add(Command("EndAuth","结束授权",false,delegate{if(Confirm("确认结束共享测试授权？"))Action("end_session",null);}));
             actions.Children.Add(Command("Exit","退出服务",false,delegate{if(Confirm("退出服务并停止接收任务？"))Action("exit",null);}));
         }
-        fields.Children.Add(actions);
+        Get<ContentControl>("FormActions").Content=actions;
     }
 }

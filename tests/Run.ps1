@@ -5,7 +5,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('SkydiveTests-' + [guid]::NewGuid(
 $null = [IO.Directory]::CreateDirectory($root)
 try {
     $exe = Join-Path $root Tests.exe
-    & (Join-Path $PSScriptRoot '..\scripts\Build-SkydiveHelper.ps1') -OutputPath $exe -Test
+    & (Join-Path $PSScriptRoot '..\scripts\Build-SkydiveHelper.ps1') -OutputPath $exe -Test -Service
     $options=@($UI.IsPresent)
     if($PreviewDirectory){$options+=[IO.Directory]::CreateDirectory($PreviewDirectory).FullName}
     & $exe @options

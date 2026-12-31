@@ -11,7 +11,7 @@ $exe=Join-Path $dest 'SkydiveService.exe'
 $codexHome=if ($env:CODEX_HOME){$env:CODEX_HOME}else{Join-Path $HOME '.codex'}
 $skill=Join-Path $codexHome 'skills\skydive-test'
 $cfg=Join-Path $codexHome 'config.toml'
-$files=@('SkydiveService.exe','SkydiveTest.exe','SkydivePanel.exe','Skydive.ico')
+$files=@('SkydiveService.exe','SkydiveTest.exe','SkydivePanel.exe','SkydivePrompt.exe','Skydive.ico')
 foreach ($file in $files){if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $file) -PathType Leaf)){throw "请先解压完整的发布包，缺少 $file"}}
 if (!$NoCodex) {
     $null=Get-Command codex -ErrorAction Stop

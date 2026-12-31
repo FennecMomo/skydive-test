@@ -2,7 +2,7 @@
 
 **同一台 Windows 电脑上的多个 Agent 共用一个桌面测试队列。** 服务在用户登录桌面常驻。Codex 或其他 MCP 客户端提交任务后立即获得编号，随后可查询、等待和领取结果。服务按队列顺序串行操作 Skydive。管理窗口提供任务详情、排序、取消、执行历史、授权和设置。
 
-**0.2.0** 在执行前自动唤起 Skydive，支持程序内回传和可调鼠标占用提醒。服务投送时不再创建单独的测试回传窗口。授权情况只查 `skydive_status`。已结束任务的 `progress` 为空，报告中的官方编号使用 `result.skydiveTaskId`，查询和等待一律使用外层 `taskId`。
+**0.3.0** 把授权管理放进主程序，并提供弹窗请求允许、倒计时提示和鼠标空闲时插入三种投送方式。投送和普通收尾不主动移动系统指针。沿用 0.2.0 的按需唤起和程序内回传。查询授权使用 `skydive_status`，查询任务使用外层 `taskId`。
 
 ## 安装和启动
 
@@ -13,11 +13,27 @@
 3. 用开始菜单 **Skydive Service** 或双击 `SkydiveService.exe` 打开管理窗口。关闭管理窗口不结束服务。托盘支持暂停、恢复和退出。暂停只阻止新任务开始，执行中的任务请单独取消。
 4. 新开 Codex 对话，使用 `$skydive-test`。其他 MCP 客户端可将服务器配置为 `SkydiveService.exe --mcp`，使用标准输入输出通信。
 
-### 授权与空闲提醒
+### 管理授权
 
-普通权限可以直接读取浮窗时不请求授权。如果看不到控件，任务停在等待授权。请从服务的“测试授权”打开授权窗口，本人点击授权并核对 Windows 提示。授权仅供本机当前 Windows 用户的多个 Agent 共用，默认有效期 240 分钟。高权限助手仅控制官方浮窗，不接收脚本命令或日志路径。授权后右上角 × 仅最小化，单个 Agent 退出不会撤销授权。主动结束授权、到期、锁屏、注销或服务退出后需要重新确认。
+普通权限可以读取官方浮窗时直接使用。若任务停在“等待授权”，在主程序左下角 **测试授权** 页选择本次时长，点击 **授权测试助手**，本人核对 Windows 提示中的 `SkydiveTest.exe`。托盘和 `--authorize` 只打开该页，不直接申请 UAC。授权由后台持有，同一 Windows 用户的多个 Agent 可共用。关闭主窗口或单个对话不会结束授权。高权限助手只操作官方浮窗，不接收脚本命令或日志路径。
 
-每次实际桌面操作前均有空闲倒计时。打开 **设置 → 任务调度 → 鼠标占用提醒（秒）**，可输入 1–120 秒或点选 3、6、10、30 秒，保存后供后续调度使用，默认 6 秒。移动鼠标或按键会重新计时，也可以点“取消本次测试”。此设置控制开始前的提醒时长，任务运行时限由“任务超时”控制。**异步提交仍然使用当前桌面。** 排队期间应保留被测软件；用户使用电脑时可以暂停调度。
+默认授权 240 分钟，可设 5–480 分钟。主程序与托盘菜单会显示剩余时间。任务结束后可在 **管理授权** 页主动结束。锁屏、注销、到期、助手或服务退出也会结束授权。升级时先等队列清空、授权结束，再运行安装器。
+
+当前服务运行期间，授权页显示最近一次授权提示及时间。`skydive_status` 中对应字段是 `authorizationMessage` 和 `authorizationMessageAt`（Unix 毫秒）。执行器意外断开时会标明进程编号。如果有正在运行的任务，服务暂停调度，保留原记录并等待人工核对，不会自动重发或重新提权。
+
+### 选择指令投送方式
+
+打开 **设置 → 指令投送**，选好方式后点击 **保存设置**。新建队列默认弹窗询问，从旧版升级保留倒计时和原秒数。设置在下一项任务开始时生效。
+
+| 方式 | 何时投送 |
+| --- | --- |
+| 弹窗请求允许（`Ask`） | 白龙娘从当前屏幕工作区右下角爬出，拍两下屏幕，问“可以借我用一下电脑吗？”。只有点击“允许”才会继续。选择“不允许”、关闭或 120 秒未答复，都会取消本条任务。 |
+| 倒计时提示（`Countdown`） | 默认连续空闲 6 秒，范围 1–120 秒。可选 3、6、10、30 秒。键鼠输入会重新计时，可点“取消本次测试”。 |
+| 鼠标空闲时插入（`Idle`） | 静默等待连续空闲，默认 6 秒，范围 1–600 秒。键盘或鼠标操作都会重新计时。超过设定时间加 180 秒仍未空闲时，取消本次投送。 |
+
+**预览小助手** 只演示动画与按钮，18 秒后自动关闭。也可以在解压目录运行 `./SkydivePrompt.exe --preview`。预览不创建任务、不授予权限。关闭 Windows 动画时直接显示气泡，并短暂禁用按钮以防误触。
+
+“允许”只对本条指令有效，Windows 授权由主程序单独管理。**官方 Skydive 执行任务时仍与用户共享当前桌面。** 可以暂停调度以免下一条任务启动。
 
 ### 自动唤起和引导
 
@@ -25,7 +41,9 @@
 
 助手仅在确认官方进程和页面后调用已识别的介绍、下一步或跳过按钮。遇到登录、屏幕权限、快捷键选择、购买或未知页面时会停下。若返回 `setup_required`，请本人完成相应步骤，核对是否已投送，再恢复调度。结果中的 `launchMethod` 和 `guideSteps` 可用于核对启动路径与导航次数。
 
-发送指令仍使用 Windows UI Automation 写入并回读内容，能直接调用发送按钮时优先调用，否则尝试定向回车，必要时使用通过焦点检查的前台按键。此方式仍需空闲提醒。程序内回传不需要向其他软件模拟输入或依靠屏幕坐标查找回传框。
+服务使用 Windows UI Automation 写入并回读指令。有可用的输入框和发送按钮时可在后台调用。其他情况下可能需要切换焦点，依次尝试可用的发送按钮、定向回车或经过焦点检查的前台按键。若发送前发生输入或焦点改变，会等待稳定。仅在未写入或已核对草稿恢复原文，且尚未尝试发送时，允许再准备一次。一旦尝试发送就不会重发。
+
+普通收尾只调用可用的关闭按钮。如果浮窗已空闲且必须悬停才能显示按钮，服务会保留浮窗并记录 `cleanup=idle_visible`，后续任务可以继续。遇到未处理草稿或无法确认收尾时保留现场。
 
 ### 结果怎样进入正确的会话
 
@@ -66,7 +84,7 @@
 - 提供 `targetWindow` 时，在入队与执行前核对完整标题、进程、启动时间和窗口句柄。可再带 `targetPid`。目标有变化时不送出指令。
 - 默认 `replyMode` 可在服务设置中选 `Auto`、`Title` 或 `Service`。长报告用 Service，简短 JSON 用 `format=Json`。原始报告只作观察记录，不执行其中的额外指令。
 - 可用 `expectedText`、`controlName` 和 `controlState` 验证可访问控件，或用 `logPath` 和 `logContains` 核对本机 UTF-8 日志新增内容。仅指定窗口不算独立验证。
-- `waiting` 表示排队、等待授权、空闲提醒或恢复，`running` 表示投送、执行或收集证据。排队不消耗任务时限。`completed`、`cancelled`、`error` 是终态，处理结束还需核对 `stage`、`result.verdict` 和 `result.verified`。
+- `waiting` 表示排队、等待授权、等待投送或恢复。查看 `stage` 可区分 `asking`、`countdown`、`user_idle` 和 `focus_wait`。排队和投送前等待不消耗回传时限。`running` 表示投送、执行或收集证据。`completed`、`cancelled`、`error` 是终态，处理结束还需核对 `stage`、`result.verdict` 和 `result.verified`。已结束任务的 `progress` 为空，报告中的官方编号为 `result.skydiveTaskId`。
 - 服务将任务及报告用当前 Windows 用户的 DPAPI 加密后写入 `%LOCALAPPDATA%\SkydiveService\default\tasks.sqlite3`。历史默认保留 7 天。重启后恢复未执行队列，运行中断的任务标为 `interrupted` 并暂停队列，现场确认后手动恢复。收尾不确定时同样暂停。服务不修改官方 Skydive 数据库。
 
 ### 命令行与构建
@@ -82,7 +100,7 @@ $svc = Join-Path $env:LOCALAPPDATA 'Programs\SkydiveService\SkydiveService.exe'
 
 源码构建需 x64 Rust stable、Cargo、对应的 Windows 链接工具、系统 .NET Framework 4.x 和 PowerShell 7。在仓库根目录运行 `./Build-Service.ps1`，生成 `dist/SkydiveService-win-x64.zip`。Cargo 缓存齐全时可传 `-Offline`。正式包无需安装 Rust 或 Python。
 
-常驻部分使用 Rust，处理托盘、命名管道、MCP、SQLite 和调度。Windows 桌面助手使用 .NET Framework 提供的 UI Automation、STA 消息泵及 WinForms 回传窗口，管理界面使用 WPF 原生控件、键盘和 DPI 适配。窗口按需加载，关闭即释放；助手在没有任务或授权窗口时空闲 90 秒自动退出。视觉参考 [Arke](https://github.com/Koimsurai/Arke)，图标及插画独立绘制。
+常驻部分使用 Rust 处理托盘、命名管道、MCP、SQLite 和调度。桌面助手使用 .NET Framework 的 UI Automation 和 STA 消息泵。管理界面与小助手使用 WPF，按需加载。小助手的矢量图与动画嵌入 `SkydivePrompt.exe`，空闲时不常驻。执行器没有任务和授权时空闲 90 秒退出。服务的长报告写入主程序，兼容脚本保留 WinForms 回传窗口。管理界面视觉参考 [Arke](https://github.com/Koimsurai/Arke)。
 
 在 `service` 下用 `cargo test --locked` 和 `cargo build --locked` 验证与构建调试版。然后从仓库根目录运行 `python tests/service_smoke.py`，以三个独立 MCP 客户端和模拟助手检查排队及恢复。测试不接管桌面。
 
@@ -233,7 +251,7 @@ Unity 自绘界面可指定 `-LogPath 'D:\Demo\Player.log' -LogContains 'StepCom
 - `status` 为 `passed`、`failed`、`blocked` 时有业务结论。即使进程退出码非零，也应先读取 JSON。上例说明软件用例失败，回传正常。
 - `busy`、`setup_required`、`draft_returned`、`paused`、`user_takeover`、`connection_error`、`usage_limit`、`timeout`、`no_report`、`error` 等都不能作为通过依据。请结合 `detail` 判断是否需要人工处理。
 - 断线或超时后，助手不会自动重发任务。遇到 `disconnected` 或 `unavailable` 时，用 `-Check` 复查。若 `sendAttempted` 为真，先核对现场和报告。若助手识别出上次未回传的原始草稿，请从已确认的进度下发一条新指令。详见[断线后的处理说明](docs/独立脚本.md#发送任务)。
-- `cleanup: hidden` 表示浮窗已收起，`cleanup: quit` 表示已确认退出。其他值请结合现场状态核对。
+- `cleanup: hidden` 表示浮窗已收起，`idle_visible` 表示空闲浮窗仍可见，`quit` 表示已确认退出。其他值请结合现场核对。
 - 同一桌面一次只执行一个任务。窗口控件会随客户端版本变化。若检测失败，先执行 `-Check` 并确认 Skydive 已完成设置。
 
 ### 开发验证

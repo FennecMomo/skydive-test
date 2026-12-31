@@ -16,7 +16,8 @@ static class Fixture
     static void Main()
     {
         Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
-        Emit(new {session="authorized"});
+        bool manual=Environment.GetEnvironmentVariable("SKYDIVE_FIXTURE_GRANT")=="1";
+        if(!manual)Emit(new {session="authorized"});
         string line;
         while((line=Console.ReadLine())!=null)
         {
@@ -24,7 +25,16 @@ static class Fixture
             var cmd=(string)v["cmd"];
             if(cmd=="exit") break;
             if(cmd=="probe"){Emit(new {probe="fixture"});continue;}
-            if(cmd=="authorize"){Emit(new {session="authorized"});continue;}
+            if(cmd=="grant"){
+                int minutes=(int)v["minutes"];
+                if(!manual || (int)v["panelPid"]<=0 || minutes<5 || minutes>480)Environment.Exit(4);
+                Emit(new {session="confirming"});
+                Thread.Sleep(900);
+                var until=DateTimeOffset.Now.AddMinutes(minutes);
+                Emit(new {session="authorized",expires=until.ToString("o"),expiryMs=until.ToUnixTimeMilliseconds()});
+                continue;
+            }
+            if(cmd=="end"){Emit(new {session="closed",reason="已结束授权。"});continue;}
             string id=(string)v["id"];
             if(cmd=="reply"){
                 lock(Gate){
@@ -51,7 +61,11 @@ static class Fixture
                 current=id;
                 File.AppendAllText("order.txt",id+"\n");
             }
-            Emit(new {@event="phase",stage="countdown",id=id});
+            string mode=(string)req["sendMode"];
+            string stage=mode=="Ask"?"asking":mode=="Idle"?"user_idle":mode=="Countdown"?"countdown":null;
+            if(stage==null || (int)req["idleSeconds"]<1)Environment.Exit(5);
+            Emit(new {@event="phase",stage=stage,id=id,progress=new {sendMode=mode,sendAttempted=false}});
+            if(task=="wait-for-permission")continue;
             new Thread(delegate(){
                 Thread.Sleep(150);
                 lock(Gate){
@@ -69,7 +83,8 @@ static class Fixture
                     if(task=="lost"){Environment.Exit(3);return;}
                     string verdict=task.StartsWith("failed")?"failed":"passed";
                     Emit(new {@event="result",id=id,result=new{status=verdict,verdict=verdict,report=task,sendAttempted=true,
-                        session="closed",sessionPid=0,helperPid=0,expires=(string)null,taskId=17,cleanup="hidden"}});
+                        session="closed",sessionPid=0,helperPid=0,expires=(string)null,taskId=17,
+                        cleanup=task=="leave-visible"?"idle_visible":"hidden"}});
                 }
             }){IsBackground=true}.Start();
         }
